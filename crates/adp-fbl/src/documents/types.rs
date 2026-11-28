@@ -45,6 +45,9 @@ pub struct FblBinding {
     pub read_only: Option<String>,
     pub text: TextDefaults,
     pub header: Option<HeaderSettings>,
+    /// *(FBL 0.23)* Where the body's root holds its document id (FBL section 17.2); none when the tool type holds no
+    /// links and is not linked to.
+    pub document_id: Option<DocumentIdSlot>,
     pub comment: Option<String>,
     pub report_unmatched: bool,
     pub blocks: Vec<BlockRule>,
@@ -127,6 +130,8 @@ pub struct BodySettings {
     pub ordinals: Vec<(String, OrdinalSettings)>,
     /// *(FBL 0.15)* grammar: `closed` reads a body's elements in the order their entries end (FBL section 4.9).
     pub order: Option<String>,
+    /// *(FBL 0.26)* A folder's plugin reader is handed the folder's listing (`listing`, FBL section 10).
+    pub listing: bool,
 }
 
 /// `body.prefixes` (FBL 0.15 section 4.9): the directives that declare a prefix or a base, and how a term is written.
@@ -214,6 +219,9 @@ pub struct TextDefaults {
     pub indent: usize,
     pub sequence_flush: bool,
     pub quote: String,
+    /// *(FBL 0.25)* Whether a replaced value keeps its style (`text.keepStyle`, default true); false writes it as a new
+    /// value is written (FBL section 6.3).
+    pub keep_style: bool,
 }
 
 impl Default for TextDefaults {
@@ -223,8 +231,17 @@ impl Default for TextDefaults {
             indent: 2,
             sequence_flush: false,
             quote: "double".into(),
+            keep_style: true,
         }
     }
+}
+
+/// *(FBL 0.23)* The slot of the body's root that holds the document id (FBL section 17.2, `document.id`): a root key in
+/// the `yaml` and `json` families, an attribute of the root element in the `xml` family.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DocumentIdSlot {
+    Key(String),
+    Attribute(String),
 }
 
 #[derive(Debug, Clone)]
@@ -622,6 +639,12 @@ pub struct InsertSettings {
     pub container: Option<String>,
     pub create: Option<CreateContainer>,
     pub keys: Vec<String>,
+    /// *(FBL 0.24)* yaml: a key a set adds to an existing entry goes right after the entry's first key (`newKeys:
+    /// after-first`), rather than at its place in `keys` (FBL section 6.2).
+    pub new_keys_after_first: bool,
+    /// *(FBL 0.8)* yaml, json: the keys every new entry of the rule is written with and no attribute supplies, with
+    /// their scalars, in the order `constant` lists them (FBL section 6.2).
+    pub constant: Vec<(String, serde_json::Value)>,
     pub emit: Option<String>,
     pub skeleton: Option<String>,
     pub when: Option<String>,

@@ -188,16 +188,20 @@ fn an_answered_operation_runs_with_its_parameter_and_is_one_undo() {
 }
 
 #[test]
-fn a_retype_is_written_as_the_binding_writes_it_unless_the_module_leaves_it_out() {
+fn a_retype_is_written_as_the_binding_writes_it_and_a_module_may_leave_it_out() {
+    // A rule of the new type reads the same entry, so the binding keeps the entry and the end set beside the retype
+    // makes it a period (FBL section 6.4).
     let mut generic = open(None);
 
-    let refused = generic.answer(&element("bbb"), "timeline.give-end", "2026-03-01T09:00:00");
+    let made = generic.answer(&element("bbb"), "timeline.give-end", "2026-03-01T09:00:00");
 
+    assert_eq!(ActionOutcome::Done, made);
     assert_eq!(
-        ActionOutcome::Refused(
-            "This file's binding cannot change an element's type; only a persistence plugin can.".into()
+        BODY.replace(
+            "    begin: 2026-02-16T14:00:00\r\n",
+            "    begin: 2026-02-16T14:00:00\r\n    end: 2026-03-01T09:00:00\r\n"
         ),
-        refused
+        generic.text()
     );
     let mut probed = open(probe());
     assert_eq!(
@@ -270,7 +274,10 @@ fn a_computed_label_is_renamed_through_the_attribute_the_module_names() {
     let refused = generic.answer(&element("aaa"), "timeline.rename", "Renamed");
     let renamed = probed.answer(&element("aaa"), "timeline.rename", "Renamed");
 
-    assert_eq!(ActionOutcome::Refused("'label' cannot be edited here.".into()), refused);
+    // The timeline description edits an element's label as its label attribute itself (etalii.adp spec 091), so the
+    // generic runtime renames it too; the module's hook names the same attribute.
+    assert_eq!(ActionOutcome::Done, refused);
+    assert_eq!(BODY.replace("label: Period", "label: Renamed"), generic.text());
     assert_eq!(ActionOutcome::Done, renamed);
     assert_eq!(BODY.replace("label: Period", "label: Renamed"), probed.text());
 }

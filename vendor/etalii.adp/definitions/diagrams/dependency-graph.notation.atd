@@ -42,14 +42,12 @@ coordinates {
   default canvas
 }
 
-/// The look is the host's shared canvas theme in its light and dark values; this type adds only the arrowhead and the
-/// loop a dependency draws when it points backwards. The dark values are the standalone host's dark surface and text,
-/// and for a node's outline the dark border the other notations give one, since the dark theme's own border all but
-/// vanishes on the dark surface.
+/// The look is the host's shared canvas theme in its light and dark values, as the standalone host draws it (its
+/// `index.css`); this type adds only the arrowhead and the loop a dependency draws when it points backwards.
 notation {
   theme {
-    tokens: { color.surface: "#FFFFFF", color.border: "#8892A6", color.text: "#1C2333", color.text.muted: "#5A6376" }
-    modes: { dark: { color.surface: "#1E293B", color.border: "#64748B", color.text: "#F1F5F9", color.text.muted: "#94A3B8" } }
+    tokens: { color.surface: "#FFFFFF", color.border: "#E2E8F0", color.text: "#0F172A", color.text.muted: "#64748B" }
+    modes: { dark: { color.surface: "#1E293B", color.border: "#334155", color.text: "#F1F5F9", color.text.muted: "#94A3B8" } }
     defaultMode: light
     followSystem: true
   }
@@ -61,7 +59,19 @@ notation {
     textAlign: center
     verticalAlign: middle
   }
-  style dependency { stroke: { color: $color.text.muted, width: 1.5 } }
+  style dependency {
+    stroke: { color: $color.text.muted, width: 1.5 }
+    font: { size: 11, color: $color.text.muted }
+  }
+  style emptyHint { font: { family: $font.body, size: 14, color: $color.text.muted } }
+  /// A new graph says how to begin, so a first-time user does not face a blank canvas (spec 088, SC-004).
+  canvas {
+    empty: {
+      text: "This graph has no nodes yet. Right-click here and choose Add node here, or drop a Node from the toolbox."
+      when: (diagram.nodesOfType('Node').size() == 0)
+      style: emptyHint
+    }
+  }
 
   node Node {
     shape: { type: roundedRect, params: { radius: 6 } }
@@ -74,6 +84,8 @@ notation {
       maxLines: 1
       overflow: ellipsis
     }
+    /// The link mark of a linked node (DISL §4.12), with a broken mark when its link does not resolve (FBL §17.6).
+    label (has(self.linked) ? "↪" : "↪⚠") as link { visible: (has(self.link)), position: outside-left, wrap: none }
     style: node
     size: { fixed: [160, 36] }
     placement: {
@@ -145,7 +157,7 @@ toolbox {
   context for Node {
     placement: menu
     standardEntries: false
-    tool "Rename…" { kind: editLabel, group: edit, icon: mdi-pencil-outline, shortcut: F2 }
+    tool "Rename…" { kind: editLabel, group: edit, icon: mdi-pencil-outline, shortcut: F2, visible: (!has(self.link)) }
     tool "Remove" { kind: delete, group: edit, icon: mdi-delete-outline, shortcut: Delete }
     tool "Add node to the right" { kind: operation, operation: addRight, group: add, icon: mdi-arrow-expand-right, shortcut: Tab }
     tool "Add node below" { kind: operation, operation: addBelow, group: add, icon: mdi-arrow-expand-down, shortcut: Enter }
@@ -161,6 +173,7 @@ toolbox {
     placement: menu
     standardEntries: false
     tool "Add node here" { kind: operation, operation: addNodeHere, group: add, icon: mdi-plus }
+    tool "Add from another document…" { kind: operation, operation: addLinkedHere, group: add, icon: mdi-link-plus }
   }
   /// A finished connect gesture from a node's side anchor to another node or to empty canvas.
   context for connection {
@@ -175,7 +188,8 @@ form node for Node {
   usage: [inspector]
   section {
     label: Identity
-    field label "Label"
+    field link { widget: lookup, visible: (has(self.link)) }
+    field label "Label" { visible: (!has(self.link)) }
   }
   section {
     label: Placement
@@ -202,6 +216,17 @@ form node for Node {
   }
 }
 
+/// The label a node added with no point is asked for; left empty, the node is called "New node".
+form addNode "Add node" {
+  icon: mdi-plus
+  usage: [popover]
+  submitLabel: "Add"
+  field label "Label" {
+    widget: text
+    initial: ('New node')
+  }
+}
+
 form dependency for DependsOn {
   usage: [inspector]
   section {
@@ -210,13 +235,13 @@ form dependency for DependsOn {
     /// The dependent, by the id the file names, whether or not a node holds it.
     item from "Depends on (from)" {
       kind: computed
-      value: (self.source.id)
+      value: (writtenEnd(self, 'source'))
       readOnlyReasons: ["Reconnecting is done on the canvas, by dragging the dependency's end to another node."]
     }
     /// The dependency, by the id the file names, whether or not a node holds it.
     item to "Depended on (to)" {
       kind: computed
-      value: (self.target.id)
+      value: (writtenEnd(self, 'target'))
       readOnlyReasons: ["Reconnecting is done on the canvas, by dragging the dependency's end to another node."]
     }
   }

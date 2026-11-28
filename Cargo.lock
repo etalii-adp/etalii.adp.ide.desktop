@@ -172,13 +172,18 @@ dependencies = [
  "adp-desl",
  "adp-diagram",
  "adp-diagram-agent-behavior-modelling",
+ "adp-diagram-ansible-structure",
+ "adp-diagram-azure-devops-pipeline",
  "adp-diagram-c4",
  "adp-diagram-causal-loop",
+ "adp-diagram-dotnet-dependency-graph",
  "adp-diagram-helm-chart",
  "adp-diagram-hype-cycle",
  "adp-diagram-mindmap",
  "adp-diagram-rdf",
+ "adp-diagram-sankey",
  "adp-diagram-sparql",
+ "adp-diagram-supply-chain",
  "adp-diagram-timeline",
  "adp-disl",
  "adp-documents",
@@ -375,11 +380,11 @@ dependencies = [
  "adp-desl",
  "adp-documents",
  "adp-fbl",
+ "adp-links",
  "adp-theme",
  "regex",
  "serde_json",
  "tempfile",
- "uuid",
 ]
 
 [[package]]
@@ -406,6 +411,7 @@ dependencies = [
  "adp-documents",
  "adp-fbl",
  "adp-history",
+ "adp-links",
  "serde_json",
  "tempfile",
 ]
@@ -468,11 +474,13 @@ dependencies = [
 name = "adp-diagram-azure-devops-pipeline"
 version = "1.0.0"
 dependencies = [
+ "adp-cel",
  "adp-context",
  "adp-core",
  "adp-diagram",
  "adp-disl",
  "adp-documents",
+ "adp-fbl",
  "adp-history",
  "adp-layout",
  "adp-theme",
@@ -555,6 +563,7 @@ dependencies = [
  "adp-diagram",
  "adp-disl",
  "adp-documents",
+ "adp-fbl",
  "adp-history",
  "adp-layout",
  "adp-theme",
@@ -627,10 +636,10 @@ dependencies = [
  "adp-fbl",
  "adp-history",
  "adp-layout",
+ "adp-links",
  "indexmap",
  "serde_json",
  "tempfile",
- "uuid",
 ]
 
 [[package]]
@@ -691,6 +700,7 @@ dependencies = [
 name = "adp-diagram-supply-chain"
 version = "1.0.0"
 dependencies = [
+ "adp-atd-runtime",
  "adp-context",
  "adp-core",
  "adp-diagram",
@@ -859,6 +869,17 @@ name = "adp-libxml2"
 version = "1.0.0"
 dependencies = [
  "cc",
+]
+
+[[package]]
+name = "adp-links"
+version = "1.0.0"
+dependencies = [
+ "adp-cel",
+ "adp-fbl",
+ "getrandom 0.3.4",
+ "roxmltree",
+ "serde_json",
 ]
 
 [[package]]

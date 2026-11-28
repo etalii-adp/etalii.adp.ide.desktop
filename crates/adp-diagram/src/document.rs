@@ -29,7 +29,7 @@ use std::rc::Rc;
 use adp_cel::Value;
 use adp_disl::behavior::write;
 use adp_disl::model::{builder, natural_ids};
-use adp_disl::{DislChange, DislElement, DislModel};
+use adp_disl::{DislChange, DislDiagram, DislElement, DislModel};
 use adp_documents::SelfWriteGuard;
 use adp_fbl::history::{DRIFT_UNDO, apply_in_order, inverse};
 use adp_fbl::model::{SourceLocation, codes};
@@ -197,6 +197,8 @@ pub struct DiagramDocument {
     beside: Beside,
     reading: Rc<Reading>,
     deleted: bool,
+    /// The workspace's links index this document's links resolve in (FBL section 17.3), once the host has built one.
+    link_index: Option<Rc<adp_links::Workspace>>,
 }
 
 impl DiagramDocument {
@@ -233,6 +235,14 @@ impl DiagramDocument {
     /// The DISL model of the body as it is now.
     pub fn model(&self) -> &DislModel {
         &self.reading.model
+    }
+
+    /// A diagram of the body as it is now for a gesture to change, reading the numbers its last layout gave the
+    /// elements as `layout.value(e, name)` does in the drawing (ATD section 8.8).
+    pub fn working(&self) -> DislDiagram {
+        let working = builder::from(self.fbl(), self.tool.definition.specification()).diagram;
+        working.set_layout_values(self.reading.model.diagram.layout_values());
+        working
     }
 
     /// The binding's reading of the body as it is now.
@@ -332,12 +342,18 @@ impl DiagramDocument {
     /// Binds every node's `self.view` to the viewer's state the tool type's module keeps of it (DISL section 12.2),
     /// so a menu and a label read the viewer's folds; nothing for a tool type that keeps none.
     pub fn bind_views(&self) {
+        crate::links::bind_linked(self, self.link_index.as_deref());
         let Some(module) = &self.tool.module else { return };
         for node in self.reading.model.diagram.nodes() {
             if let Some(view) = module.view_of(self, &node) {
                 node.set_view(Some(view));
             }
         }
+    }
+
+    /// The workspace's links index, once the host has built one (FBL section 17.3).
+    pub fn link_index(&self) -> Option<&Rc<adp_links::Workspace>> {
+        self.link_index.as_ref()
     }
 
     /// Whether a drag of `element` proposes a new parent rather than a place: its notation's placement leaves both
@@ -478,15 +494,60 @@ impl DiagramDocument {
                     // what it names.
                     source: element.source().map(|s| s.id()).or_else(|| element.source_id()),
                     target: element.target().map(|t| t.id()).or_else(|| element.target_id()),
+                    // What is stored, and the value of every fixed attribute, which is never stored (DISL section 4.3).
                     attributes: element
                         .attributes()
                         .iter()
-                        .map(|(k, v)| (k.clone(), text_of(v)))
+                        .map(|(k, v)| (k.clone(), self.displayed(element, k, v)))
+                        .chain(
+                            element
+                                .element_type()
+                                .attributes
+                                .values()
+                                .filter(|a| a.json.get("fixed").is_some())
+                                .map(|a| (a.name.clone(), text_of(&element.value_of(&a.name)))),
+                        )
                         .collect(),
                     id,
                 }
             })
             .collect()
+    }
+
+    /// The text of `value`, attribute `attribute` of `element`: a value of a data type with a `display` as that
+    /// summarises it (DISL section 4.5, `value` and `self` bound to the struct), each item of a list so, else as
+    /// [`text_of`] writes it.
+    fn displayed(&self, element: &DislElement, attribute: &str, value: &Value) -> String {
+        let specification = self.tool.definition.specification();
+        let display = element
+            .element_type()
+            .attributes
+            .get(attribute)
+            .map(|a| &specification.root()["metamodel"]["dataTypes"][a.type_name.as_str()]["display"])
+            .filter(|d| !d.is_null());
+        let Some(source) =
+            display.and_then(|d| d.get("cel").and_then(serde_json::Value::as_str).or_else(|| d.as_str()))
+        else {
+            return text_of(value);
+        };
+        let Ok(program) = specification.environment("element", &["value"]).compile(source) else {
+            return text_of(value);
+        };
+        let one = |item: &Value| {
+            let variables = std::collections::HashMap::from([
+                ("self".to_owned(), item.clone()),
+                ("value".to_owned(), item.clone()),
+                ("diagram".to_owned(), element.diagram().to_value()),
+            ]);
+            program
+                .evaluate(&variables)
+                .map_or_else(|_| text_of(item), |v| text_of(&v))
+        };
+        match value {
+            Value::List(items) => items.iter().map(one).collect::<Vec<_>>().join(", "),
+            Value::Null => String::new(),
+            other => one(other),
+        }
     }
 
     /// Plans `changes` as one edit labelled `label`, each against the document as the ones before it left it; the
@@ -533,7 +594,7 @@ impl DiagramDocument {
             Body::Declared(open) => Some(&**open),
             _ => None,
         };
-        let changes = self.removals_bottom_up(changes, opened);
+        let changes = sets_into_adds(self.removals_bottom_up(changes, opened));
         // An element created in this edit whose id is computed (DISL section 11.5) is read back under the id the binding
         // gives it, which an add under it in the same edit names as its parent.
         let mut made: HashMap<String, String> = HashMap::new();
@@ -583,6 +644,12 @@ impl DiagramDocument {
                 {
                     *parent = read.clone();
                 }
+                // A set on an element created or connected earlier in this edit names it as the binding reads it back.
+                if let ModelChange::Set { id, .. } = &mut model_change
+                    && let Some(read) = made.get(id.as_str())
+                {
+                    *id = read.clone();
+                }
                 // An entry the binding names by its place (an id it does not store) is named by the place it has now:
                 // an earlier change of this edit may have moved it.
                 if !steps.is_empty() {
@@ -598,7 +665,10 @@ impl DiagramDocument {
                     *slot = None;
                 }
                 let created = match (change, &model_change) {
-                    (DiagramChange::Disl(DislChange::Create { id, .. }), ModelChange::Add { .. }) => Some(id.clone()),
+                    (
+                        DiagramChange::Disl(DislChange::Create { id, .. } | DislChange::Connect { id, .. }),
+                        ModelChange::Add { .. },
+                    ) => Some(id.clone()),
                     _ => None,
                 };
                 let known: Option<std::collections::HashSet<String>> = created
@@ -608,10 +678,35 @@ impl DiagramDocument {
                 let planned = body.change(&model_change);
                 if let (Some(id), Some(known)) = (created, known)
                     && matches!(planned, PlanResult::Planned(_))
-                    && let Some(new) = body.model().elements.into_iter().find(|e| !known.contains(&e.id))
-                    && new.id != id
                 {
-                    made.insert(id, new.id);
+                    let elements = body.model().elements;
+                    // An add the binding met with an entry already there, which the entry before it wrote with it (a
+                    // pipeline's new stage holds its first job), names that entry: of its type, under its parent,
+                    // holding what the add holds.
+                    let met = || {
+                        let ModelChange::Add {
+                            type_name,
+                            attributes,
+                            parent_id,
+                            ..
+                        } = &model_change
+                        else {
+                            return None;
+                        };
+                        elements
+                            .iter()
+                            .find(|e| {
+                                e.type_name == *type_name
+                                    && e.parent_id == *parent_id
+                                    && attributes.iter().all(|(k, v)| e.attributes.get(k) == Some(v))
+                            })
+                            .cloned()
+                    };
+                    if let Some(new) = elements.iter().find(|e| !known.contains(&e.id)).cloned().or_else(met)
+                        && new.id != id
+                    {
+                        made.insert(id, new.id);
+                    }
                 }
                 match planned {
                     PlanResult::Planned(edit) if !edit.splices.is_empty() => steps.push(EditStep {
@@ -622,6 +717,32 @@ impl DiagramDocument {
                     PlanResult::Planned(_) => {}
                     PlanResult::Refused(reason) | PlanResult::Invalid(reason) => return Err(reason),
                 }
+            }
+            if let Some((id, x, y)) = place.clone()
+                && let Some(kept) = self.tool.module.as_ref().and_then(|m| {
+                    let id = made.get(&id).cloned().unwrap_or(id.clone());
+                    m.kept_place(self, &id, x, y, !explicit)
+                })
+            {
+                // View data the body keeps (DISL section 11.6): planned as a change of the body, in the same edit.
+                if let Some(kept) = kept {
+                    let kept = if steps.is_empty() {
+                        kept
+                    } else {
+                        placed_now(&self.reading.fbl, &body.model(), kept)
+                    };
+                    let before = Fingerprint::of(body.bytes());
+                    match body.change(&kept) {
+                        PlanResult::Planned(edit) if !edit.splices.is_empty() => steps.push(EditStep {
+                            file: EditedFile::Body,
+                            splices: edit.splices,
+                            before,
+                        }),
+                        PlanResult::Planned(_) => {}
+                        PlanResult::Refused(reason) | PlanResult::Invalid(reason) => return Err(reason),
+                    }
+                }
+                continue;
             }
             if let Some((id, x, y)) = place {
                 let Some(registration) = registration.as_mut() else {
@@ -1025,6 +1146,36 @@ fn places(model: &FblModel) -> HashMap<String, Vec<(String, usize)>> {
 
 /// `change` with each id of an entry `before` names by its place (an id the binding does not store) as `now` names
 /// the entry at that place.
+/// `changes` with every set of an element created or connected earlier in the same edit folded into that create or
+/// connect, so that the entry is written once with all its keys, as a module writes a new entry, rather than written
+/// and then given the keys the set adds wherever the binding puts a key an entry lacks.
+fn sets_into_adds(changes: Vec<DiagramChange>) -> Vec<DiagramChange> {
+    let mut folded: Vec<DiagramChange> = Vec::with_capacity(changes.len());
+    for change in changes {
+        if let DiagramChange::Disl(DislChange::Set {
+            element_id, attributes, ..
+        }) = &change
+            && let Some(DiagramChange::Disl(
+                DislChange::Create { attributes: added, .. } | DislChange::Connect { attributes: added, .. },
+            )) = folded.iter_mut().find(|c| {
+                matches!(c, DiagramChange::Disl(DislChange::Create { id, .. } | DislChange::Connect { id, .. })
+                    if id == element_id)
+            })
+        {
+            for (name, value) in attributes.iter() {
+                if value.is_null() {
+                    added.remove(name);
+                } else {
+                    added.insert(name.clone(), value.clone());
+                }
+            }
+            continue;
+        }
+        folded.push(change);
+    }
+    folded
+}
+
 fn placed_now(before: &FblModel, now: &FblModel, change: ModelChange) -> ModelChange {
     let unstored: std::collections::HashSet<&str> = before
         .elements
@@ -1158,7 +1309,15 @@ impl Body {
             };
             return Body::Missing { bytes, finding };
         };
-        match PluginBody::open(bytes.clone(), tool.binding.clone(), Some(plugin), file_name) {
+        // The files a case holds beside the body are handed to the plugin with it: what its reader follows from the
+        // body (a solution's project files), which on disk it reads itself.
+        let beside = folder
+            .into_iter()
+            .flatten()
+            .filter(|(name, _)| name.as_str() != file_name)
+            .map(|(name, bytes)| adp_fbl::plugins::PluginFile::new(name.clone(), bytes.clone()))
+            .collect();
+        match PluginBody::open_beside(bytes.clone(), tool.binding.clone(), Some(plugin), file_name, beside) {
             Ok(body) => Body::Plugin(body),
             Err(reason) => Body::Missing {
                 bytes,
@@ -1270,6 +1429,8 @@ pub struct DiagramDocuments {
     modules: HashMap<String, Box<dyn ModuleDocuments>>,
     /// Whether the documents are working copies held in memory: an edit changes their bytes and writes nothing.
     in_memory: bool,
+    /// The workspace's links index (FBL section 17.3), once the host has built one.
+    link_index: Option<Rc<adp_links::Workspace>>,
 }
 
 /// What a module that reads its documents itself keeps of them in the project's documents
@@ -1504,7 +1665,7 @@ impl DiagramDocuments {
                 reading
             }
         };
-        DiagramDocument {
+        let document = DiagramDocument {
             tool,
             body_path,
             registration_path,
@@ -1513,7 +1674,22 @@ impl DiagramDocuments {
             beside,
             reading,
             deleted: false,
+            link_index: self.link_index.clone(),
+        };
+        // View data kept in the body (DISL section 11.6, `view.bind`) is part of the reading: what `self.view` reads of
+        // it is bound as soon as the body is read, so that a size or a placement that reads it is measured as the body
+        // now keeps it (DISL 0.11, `self.view.groups`). Viewer state stays bound where a gesture binds it.
+        let kept_in_body = document
+            .tool
+            .definition
+            .specification()
+            .root()
+            .pointer("/persistence/view/bind")
+            .is_some();
+        if kept_in_body {
+            document.bind_views();
         }
+        document
     }
 
     /// Replaces the bytes of the document at `index` and reads it again.
@@ -1524,7 +1700,43 @@ impl DiagramDocuments {
         let mut document = self.read(tool, body_path.clone(), registration_path, body, registration, beside);
         document.deleted = deleted;
         self.documents[index] = document;
+        self.reindex(index);
         self.mark_changed(&body_path);
+    }
+
+    /// The workspace's links index the documents resolve their links in (FBL section 17.3), with the open documents
+    /// as they are now in place of what it read of their files; every open document is given it.
+    pub fn set_link_index(&mut self, mut index: adp_links::Workspace) {
+        for document in &self.documents {
+            if let Some(indexed) = crate::links::indexed(document) {
+                index.put(indexed);
+            }
+        }
+        let index = Rc::new(index);
+        self.link_index = Some(index.clone());
+        for document in &mut self.documents {
+            document.link_index = Some(index.clone());
+        }
+    }
+
+    pub fn link_index(&self) -> Option<&Rc<adp_links::Workspace>> {
+        self.link_index.as_ref()
+    }
+
+    /// Puts the document at `index`, as it is now, in the links index, when there is one.
+    fn reindex(&mut self, index: usize) {
+        let Some(current) = self.link_index.as_ref() else {
+            return;
+        };
+        let Some(indexed) = crate::links::indexed(&self.documents[index]) else {
+            return;
+        };
+        if current.document(&indexed.path) == Some(&indexed) {
+            return;
+        }
+        let mut updated = (**current).clone();
+        updated.put(indexed);
+        self.set_link_index(updated);
     }
 
     /// Applies `edit` to its document and writes what changed to disk; the edit that reverses it, or the refusal

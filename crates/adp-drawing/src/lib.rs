@@ -358,13 +358,27 @@ pub fn notation_scene(
     );
     let diagram = &document.model().diagram;
     let module = document.tool().module.as_deref();
+    // The sizes the attributes keep, in canvas units (DISL section 6.6, `size.width` and `size.height`).
+    let extents = document.extents();
     let positions: HashMap<String, Rect> = elements
         .iter()
         .filter(|e| e.kind == ElementKind::Node)
         .filter_map(|e| {
             let measured = module.and_then(|m| m.size_of(document, &diagram.element_by_id(&e.id)?));
             let Some((width, height)) = measured else {
-                let (width, height) = default_size(definition.element_type(&e.element_type)?);
+                let (mut width, mut height) = default_size(definition.element_type(&e.element_type)?);
+                let canvas = |length: &Option<adp_diagram::sizing::Length>| match length {
+                    Some(adp_diagram::sizing::Length::Canvas(units)) => Some(*units),
+                    _ => None,
+                };
+                // Not of a node the module places on its own axes, whose extent is in their units.
+                let placed_by_module = diagram
+                    .element_by_id(&e.id)
+                    .is_some_and(|element| module.is_some_and(|m| m.position(&element).is_some()));
+                if let Some(extent) = extents.get(&e.id).filter(|_| !placed_by_module) {
+                    width = canvas(&extent.width).unwrap_or(width);
+                    height = canvas(&extent.height).unwrap_or(height);
+                }
                 return Some((e.id.clone(), Rect::new(e.x, e.y, width, height)));
             };
             // A size the module measures goes with a position that is the node's centre.
@@ -375,9 +389,33 @@ pub fn notation_scene(
         })
         .collect();
     // The view draws what its viewpoint shows (DISL section 3.5).
-    let shown: Option<HashSet<String>> = session
+    let mut shown: Option<HashSet<String>> = session
         .uses_viewpoint(specification)
         .then(|| diagram.shown_in(session.viewpoint()).iter().map(|e| e.id()).collect());
+    // A collapsible container its view keeps collapsed draws none of what it holds (DISL section 6.7).
+    // The view as the element holds it, else as the module keeps it (a viewer state the description starts in).
+    let collapsed = |element: &adp_disl::DislElement| {
+        element
+            .view()
+            .or_else(|| {
+                module
+                    .filter(|m| m.draws_initial_views())
+                    .and_then(|m| m.view_of(document, element))
+            })
+            .is_some_and(|view| view.get("collapsed").and_then(|v| v.as_bool()) == Some(true))
+            && adp_scene::notation::compile::node_notation(specification, &element.type_name())["container"]["collapsible"]
+                == true
+    };
+    let hidden: HashSet<String> = diagram
+        .elements()
+        .iter()
+        .filter(|e| std::iter::successors(e.parent(), |p| p.parent()).any(|a| collapsed(&a)))
+        .map(|e| e.id())
+        .collect();
+    if !hidden.is_empty() {
+        let all = shown.unwrap_or_else(|| diagram.elements().iter().map(|e| e.id()).collect());
+        shown = Some(all.into_iter().filter(|id| !hidden.contains(id)).collect());
+    }
     let folding = Folding::default();
     let options = SceneOptions {
         selection: &[],

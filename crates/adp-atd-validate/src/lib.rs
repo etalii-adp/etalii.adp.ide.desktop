@@ -108,10 +108,11 @@ impl IdSource for StepIds {
 }
 
 /// Replays `case` through `runtime`, the tool of `description`, and every difference from what it states.
-/// The files of a folder subject's case, by their paths in the case: every input the case names (FBL section 10). None
-/// for a file body.
+/// The files of a folder subject's case, by their paths in the case: every input the case names (FBL section 10), and
+/// so the files a file body's reader capability is handed beside the body (ATD's reader input `files`: a solution's
+/// project files). None for a file body read by its declared rules.
 pub fn folder_of(runtime: &RuntimeTool, case: &Case) -> Option<BTreeMap<String, Vec<u8>>> {
-    if !runtime.tool.binding.body.is_folder {
+    if !runtime.tool.binding.body.is_folder && runtime.tool.binding.plugin.is_none() {
         return None;
     }
     Some(
@@ -203,12 +204,14 @@ pub fn validate(runtime: &RuntimeTool, description: &Description, case: &Case) -
     let read_by = |item: &Json| constructs.rule(item["type"].as_str());
     let found_by = |item: &Json| constructs.code(item["rule"].as_str().or_else(|| item["code"].as_str()));
     let from_module = case.fixture["recordedFrom"] == "module";
+    let chrome = chrome_ids(runtime.tool.definition.specification().root());
     let (nodes, relations) = (Json::Array(nodes), Json::Array(relations));
     if from_module {
         let case_draws = drawing_of(case, &case.fixture["drawing"]).map(|drawing| meaning::drawn_ids(&drawing));
         let description_draws = replay.drawing().ok().map(|drawing| meaning::drawn_ids(&drawing));
         let stated = meaning::stated_by(read);
-        for (expected, actual) in [(&read["elements"], &nodes), (&read["relations"], &relations)] {
+        let elements = without_chrome(&read["elements"], &chrome);
+        for (expected, actual) in [(&elements, &nodes), (&read["relations"], &relations)] {
             let reading = meaning::Reading {
                 expected,
                 actual,
@@ -274,6 +277,8 @@ pub fn validate(runtime: &RuntimeTool, description: &Description, case: &Case) -
             .find_map(|gesture| step[gesture]["element"].as_str().map(str::to_owned))
             .or_else(|| step["delete"][0].as_str().map(str::to_owned))
             .or(element);
+        // A gesture on chrome a module sends as an element (ATD §2.3) is refused, whatever the sentence.
+        let on_chrome = from_module && element.as_ref().is_some_and(|id| chrome.contains(id));
         let element_type = element.and_then(|id| replay.types().remove(&id));
         let element_type = element_type.as_deref();
         let _ = replay.workspace.take_executed();
@@ -286,7 +291,7 @@ pub fn validate(runtime: &RuntimeTool, description: &Description, case: &Case) -
         };
         match (&outcome, expected_refusal) {
             (Ok(()), None) => {}
-            (Err(actual), Some(expected)) if same_refusal(expected, actual) => {}
+            (Err(actual), Some(expected)) if same_refusal(expected, actual) || on_chrome => {}
             (Err(actual), expected) => differences.push(Difference {
                 step: number,
                 part: "refused",
@@ -370,7 +375,23 @@ fn at_lines(replay: &Replay, expected: &Json, findings: Vec<Json>, from_module: 
             let Some(id) = finding["element"].as_str() else {
                 return finding;
             };
-            let Some(line) = document.fbl().elements.iter().find(|e| e.id == id).map(|e| e.line) else {
+            // An element the binding reads under an id of its own (a Sankey flow, whose id the description derives) is
+            // found by the model's id.
+            let line = document
+                .fbl()
+                .elements
+                .iter()
+                .find(|e| e.id == id)
+                .map(|e| e.line)
+                .or_else(|| {
+                    document
+                        .model()
+                        .diagram
+                        .element_by_id(id)
+                        .and_then(|e| e.line())
+                        .and_then(|l| usize::try_from(l).ok())
+                });
+            let Some(line) = line else {
                 return finding;
             };
             let mut at_line = finding.clone();
@@ -385,6 +406,54 @@ fn at_lines(replay: &Replay, expected: &Json, findings: Vec<Json>, from_module: 
             if expected.contains(&at_line) { at_line } else { finding }
         })
         .collect()
+}
+
+/// The ids the description's wire-id blocks (`x-<prefix>.elements`) give pieces of chrome a module sends as elements
+/// (ATD §2.3): the SPARQL header band's `header:query`.
+fn chrome_ids(specification: &Json) -> BTreeSet<String> {
+    specification
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| key.starts_with("x-"))
+        .filter_map(|(_, block)| block.get("elements")?.as_object())
+        .flat_map(|elements| elements.values().filter_map(Json::as_str).map(str::to_owned))
+        .collect()
+}
+
+/// Whether the description's wire-id block says the module's moves by a distance start at a node's centre (`x-<prefix>`
+/// with `moves: { from: centre }`, ATD §2.3): a Sankey module gives a node's place as its centre and reads the place a
+/// move gives as its top left.
+fn moves_from_centre(specification: &Json) -> bool {
+    specification
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| key.starts_with("x-"))
+        .any(|(_, block)| block["moves"]["from"] == "centre")
+}
+
+/// A case's list of elements without those that stand for chrome.
+fn without_chrome(elements: &Json, chrome: &BTreeSet<String>) -> Json {
+    match elements.as_array() {
+        Some(items) => Json::Array(
+            items
+                .iter()
+                .filter(|item| !item["id"].as_str().is_some_and(|id| chrome.contains(id)))
+                .cloned()
+                .collect(),
+        ),
+        None => elements.clone(),
+    }
+}
+
+/// A case's drawing without the elements that stand for chrome.
+fn drawn_without_chrome(drawing: &Json, chrome: &BTreeSet<String>) -> Json {
+    let mut drawing = drawing.clone();
+    if drawing.get("elements").is_some() {
+        drawing["elements"] = without_chrome(&drawing["elements"], chrome);
+    }
+    drawing
 }
 
 /// Whether two reasons a gesture was refused with are the same refusal (ATD §2.3, spec 067, FR-011): both tools refuse
@@ -545,7 +614,11 @@ impl Replay {
         from_module: bool,
     ) {
         let difference = match self.drawing() {
-            Ok(actual) if from_module => meaning::drawing_difference(expected, &actual).map(|(want, got, id)| {
+            Ok(actual) if from_module => meaning::drawing_difference(
+                &drawn_without_chrome(expected, &chrome_ids(self.tool.definition.specification().root())),
+                &actual,
+            )
+            .map(|(want, got, id)| {
                 let type_of =
                     |item: &Json| (item["id"] == id.as_str()).then(|| item["type"].as_str().map(str::to_owned));
                 let drawn = ["elements", "edges"]
@@ -596,6 +669,11 @@ impl Replay {
 
     /// One gesture of a case (ATD §2.3), made as the reference host's recorder made it.
     fn step(&mut self, step: &Json) -> Result<(), String> {
+        if let Some(action) = step.get("action").and_then(Json::as_str)
+            && let Some(made) = self.module_gesture(action, step.get("select"))
+        {
+            return made;
+        }
         if let Some(select) = step.get("select") {
             self.select(select)?;
         }
@@ -633,6 +711,63 @@ impl Replay {
             return history(self.workspace.redo());
         }
         Err(format!("The runner knows no step {step}."))
+    }
+
+    /// A module's gesture on a group heading or on the diagram as a whole, as the description's wire-id block names it
+    /// (ATD §2.3, spec 087): `headings.collapse` and `headings.expand` on a selection `<element>#<key>` fold and unfold
+    /// that group, and a gesture of `filters` on the element `elements.diagram` names sets the filters it lists. None
+    /// for any other gesture.
+    fn module_gesture(&mut self, action: &str, select: Option<&Json>) -> Option<Result<(), String>> {
+        let selected = match select.and_then(Json::as_array).map(Vec::as_slice) {
+            Some([one]) => one.as_str()?.to_owned(),
+            _ => return None,
+        };
+        let specification = self.tool.definition.specification().root().clone();
+        let blocks: Vec<&Json> = specification
+            .as_object()?
+            .iter()
+            .filter(|(key, _)| key.starts_with("x-"))
+            .map(|(_, block)| block)
+            .collect();
+        for block in blocks {
+            let heading = |gesture: &str| block.pointer(&format!("/headings/{gesture}")).and_then(Json::as_str);
+            let folded = if heading("collapse") == Some(action) {
+                Some(true)
+            } else if heading("expand") == Some(action) {
+                Some(false)
+            } else {
+                None
+            };
+            if let Some(folded) = folded {
+                let Some((element, key)) = selected.split_once('#') else {
+                    return Some(Err(format!("nothing has the id '{selected}'")));
+                };
+                return Some(self.session.fold_group(&mut self.workspace, element, key, folded));
+            }
+            let diagram = block.pointer("/elements/diagram").and_then(Json::as_str);
+            if let Some(filters) = block
+                .pointer("/filters")
+                .and_then(|f| f.get(action))
+                .and_then(Json::as_object)
+            {
+                if diagram != Some(selected.as_str()) {
+                    return Some(Err(format!("nothing has the id '{selected}'")));
+                }
+                for (filter, value) in filters {
+                    let value = match value {
+                        Json::Bool(on) => adp_cel::Value::Bool(*on),
+                        Json::String(text) => adp_cel::Value::String(text.clone()),
+                        Json::Number(n) => adp_cel::Value::Double(n.as_f64().unwrap_or_default()),
+                        _ => adp_cel::Value::Null,
+                    };
+                    if let Err(refusal) = self.session.set_filter(&mut self.workspace, filter, &value) {
+                        return Some(Err(refusal));
+                    }
+                }
+                return Some(Ok(()));
+            }
+        }
+        None
     }
 
     /// `hierarchy.add` (ATD §2.3): the explorer's add of a document of the case's own tool type, named `args.text`, into
@@ -837,7 +972,22 @@ impl Replay {
         let relations = self
             .session
             .relation_types_between(self.workspace.documents(), source, None);
-        let named = relations.iter().find(|relation| *relation == name);
+        // A relation type by its name, else by the wire id the description's connect entry gives it (`connect:
+        // "fdg.connect.<relation>"`, ATD §2.3).
+        let ids = self.tool.definition.ids();
+        let wire = |relation: &String| {
+            let mut bindings = adp_cel::Map::default();
+            bindings.insert("relation".to_owned(), adp_cel::Value::from(relation.as_str()));
+            let id = ids.action_id(&[], "connect", None, &bindings);
+            // Without a wire id of its own a connect entry is named `connect`, which is the host's generic gesture.
+            id != "connect" && id == name
+        };
+        let named = relations
+            .iter()
+            .find(|relation| *relation == name)
+            .or_else(|| relations.iter().find(|relation| wire(relation)));
+        let name = named.cloned().unwrap_or_else(|| name.to_owned());
+        let name = name.as_str();
         if let Some(created) = created {
             let (x, y) = point_of(&created["at"])?;
             let relation = named
@@ -986,6 +1136,8 @@ impl Replay {
                 return self.edit_label(&element, label.as_deref(), value);
             }
             ActionOutcome::Refused(reason) => return Err(reason),
+            // Opening another document changes nothing of this one.
+            ActionOutcome::Open { .. } => return Ok(()),
             ActionOutcome::Prompt(prompt) => prompt,
         };
         let answer = match prompt {
@@ -1005,7 +1157,7 @@ impl Replay {
             .session
             .answer_with_ids(&mut self.workspace, target, action, &answer, &self.ids)
         {
-            ActionOutcome::Done => Ok(()),
+            ActionOutcome::Done | ActionOutcome::Open { .. } => Ok(()),
             ActionOutcome::Refused(reason) => Err(reason),
             ActionOutcome::Prompt(_) => Err("the answer asked again".to_owned()),
         }
@@ -1088,9 +1240,18 @@ impl Replay {
                 }
                 None => place,
             };
+            // A module whose distance moves start at a node's centre, as its wire-id block says (`moves: { from:
+            // centre }`), took the drop that far from there (ATD §2.3).
+            let half = |size: &str| {
+                if moves_from_centre(self.tool.definition.specification().root()) {
+                    bounds[size].as_f64().unwrap_or(0.0) / 2.0
+                } else {
+                    0.0
+                }
+            };
             let (x, y) = (
-                corner("x", "w", element.x) + distance("dx"),
-                corner("y", "h", element.y) + distance("dy"),
+                corner("x", "w", element.x) + half("w") + distance("dx"),
+                corner("y", "h", element.y) + half("h") + distance("dy"),
             );
             return self.session.move_element_to(&mut self.workspace, id, x, y);
         }

@@ -22,7 +22,7 @@ use std::rc::Rc;
 use adp_cel::{BoundedRegex, Value};
 
 use crate::documents::types::{
-    AttributeBinding, BlockRule, Family as FamilyName, FblBinding, HeaderSettings, Rule, Slot,
+    AttributeBinding, BlockRule, DocumentIdSlot, Family as FamilyName, FblBinding, HeaderSettings, Rule, Slot,
 };
 use crate::model::{FblOptions, Finding, FindingSeverity, SourceLocation};
 use crate::planning::plan::{Plan, Planning, refuse};
@@ -408,6 +408,27 @@ impl Family {
         }
     }
 
+    /// The entry of the body's root: a `yaml` or `json` body's root value, an `xml` body's root element; none for a
+    /// family whose bodies have no one root.
+    pub fn root_entry(&self) -> Option<EntryId> {
+        match &self.kind {
+            FamilyKind::Yaml(_) | FamilyKind::Json(_) => self.tree_root(),
+            FamilyKind::Xml(_) => self.xml_document(),
+            _ => None,
+        }
+    }
+
+    /// *(FBL 0.23)* The document id the body's root holds in `slot` (FBL section 17.2), or none: a root key of a `yaml`
+    /// or `json` body, an attribute of an `xml` body's root element. An empty value is no id.
+    pub fn document_id(&self, slot: &DocumentIdSlot) -> Option<String> {
+        let id = match (&self.kind, slot) {
+            (FamilyKind::Yaml(_) | FamilyKind::Json(_), DocumentIdSlot::Key(key)) => self.tree_root_text(key),
+            (FamilyKind::Xml(_), DocumentIdSlot::Attribute(name)) => self.xml_root_attribute(name),
+            _ => None,
+        }?;
+        (!id.is_empty()).then_some(id)
+    }
+
     /// Findings about entries no rule claimed, once reading is done.
     pub fn after_read(&self, claimed_by: &dyn Fn(EntryId) -> Option<String>) {
         match &self.kind {
@@ -438,6 +459,15 @@ impl Family {
             FamilyKind::Xml(_) => self.xml_write(plan, element, changes),
             FamilyKind::Grammar(_) => self.grammar_write(plan, element, changes),
             FamilyKind::Lines(_) => self.lines_write(plan, element, changes),
+        }
+    }
+
+    /// *(FBL 0.23)* Writes `key` into the body's root when no rule reads the root (section 17.2); refused for a family
+    /// that cannot.
+    pub fn write_root_key(&self, plan: &mut Plan<'_>, key: &str, value: &Value) -> Planning {
+        match &self.kind {
+            FamilyKind::Yaml(_) => self.yaml_write_root_key(plan, key, value),
+            _ => refuse("No rule of this file's binding reads its root."),
         }
     }
 

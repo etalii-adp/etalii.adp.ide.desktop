@@ -45,7 +45,7 @@ const SMALL = pageOf("small", [
   'link source -> up + "a note"',
   "link source -> down -",
   "link source -> late + delayed",
-  "link up -> back + weight=2",
+  "link up -> back + flipped weight=2",
   "link back -> up -",
   "",
   'loop B1 "Check" up back',
@@ -119,6 +119,29 @@ const steps = (page, n) => page.evaluate(n => { running = false; for (let i = 0;
   const colours = await page.evaluate(() => [drawGraph.toString().includes("[61, 214, 198]"), drawGraph.toString().includes("[255, 111, 174]")]);
   check("positive dots are teal and negative ones pink", colours.every(Boolean));
 
+  // Each link bows to the side the canvas bows it: left of its direction of travel, right when flipped (FR-035 (h)).
+  const sides = await page.evaluate(() => links.map(l => {
+    const a = nodes[l.f], b = nodes[l.t], p = l.geo.pts[l.geo.pts.length >> 1];
+    return [l.flip, Math.sign((b.x - a.x) * (p[1] - (a.y + b.y) / 2) - (b.y - a.y) * (p[0] - (a.x + b.x) / 2))];
+  }));
+  check("each link bows to the canvas's side, a flipped one to the other", sides.some(([flip]) => flip) && sides.every(([flip, side]) => side === (flip ? 1 : -1)), JSON.stringify(sides));
+  // As deep as the canvas bows it: a quadratic curve whose control point lies 0.2 of the chord from its middle reaches
+  // 0.1 of the chord at its apex (FR-035 (h)).
+  const depths = await page.evaluate(() => links.map(l => {
+    const a = nodes[l.f], b = nodes[l.t], len = Math.hypot(b.x - a.x, b.y - a.y);
+    return Math.max(...l.geo.pts.map(p => Math.abs((b.x - a.x) * (p[1] - a.y) - (b.y - a.y) * (p[0] - a.x)) / len)) / len;
+  }));
+  check("each link bows as deep as the canvas bows it", depths.every(d => Math.abs(d - 0.1) < 0.005), JSON.stringify(depths));
+  // Each loop's name is drawn under its badge, as the canvas shows it (FR-035 (i)).
+  const written = await page.evaluate(() => {
+    const texts = [], fillText = g.fillText;
+    g.fillText = function (text, ...rest) { texts.push(String(text)); return fillText.call(this, text, ...rest); };
+    drawGraph();
+    g.fillText = fillText;
+    return loops.map(lp => texts.includes(lp.name));
+  });
+  check("each loop's name is drawn on the canvas", written.length > 0 && written.every(Boolean), JSON.stringify(written));
+
   // The heatmap's four readings (FR-015).
   const seen = {};
   for (const mode of ["backlog", "pressure", "throughput", "level"]) {
@@ -138,8 +161,37 @@ const steps = (page, n) => page.evaluate(n => { running = false; for (let i = 0;
   await page.mouse.move(5, 5);
   await page.click("#loops .loop");
   check("clicking pins it", await page.evaluate(() => pinnedLoop === loops[0]));
+  const rowLook = () => page.evaluate(() => getComputedStyle(document.querySelector("#loops .loop")).borderColor);
+  const pinnedLook = await rowLook();
+  check("pinning shows the Clear button", await page.isVisible("#loopsClear"));
   await page.click("#loops .loop");
   check("a second click lets it go", await page.evaluate(() => pinnedLoop === null));
+  // The pointer is still on the row: the loop must no longer be traced, nor its row look pinned (FR-035 (j)).
+  check("and it is no longer traced while the pointer stays on its row", await page.evaluate(() => activeLoop() === null && !document.querySelector("#loops .loop.on")));
+  check("and its row, still hovered, no longer looks pinned", (await rowLook()) !== pinnedLook, pinnedLook);
+  check("letting go hides the Clear button", !(await page.isVisible("#loopsClear")));
+  await page.click("#loops .loop");
+  await page.click("#loopsClear");
+  check("the Clear button lets a pinned loop go", await page.evaluate(() => pinnedLoop === null && activeLoop() === null));
+  await page.click("#loops .loop");
+  await page.keyboard.press("Escape");
+  check("Esc lets a pinned loop go", await page.evaluate(() => pinnedLoop === null));
+  await page.click("#loops .loop");
+  const empty = await page.evaluate(() => {
+    const r = gc.getBoundingClientRect();
+    for (let y = r.top + 5; y < r.bottom; y += 7) for (let x = r.left + 5; x < r.right; x += 7) {
+      const [wx, wy] = [(x - r.left - view.x) / view.s, (y - r.top - view.y) / view.s];
+      if (!pick(wx, wy)) return [x, y];
+    }
+    return null;
+  });
+  await page.mouse.click(empty[0], empty[1]);
+  check("a click on the background lets a pinned loop go", await page.evaluate(() => pinnedLoop === null));
+  await page.click("#loops .loop");
+  const onVariable = await page.evaluate(() => { const r = gc.getBoundingClientRect(), n = nodes[0]; return [r.left + view.x + n.x * view.s, r.top + view.y + n.y * view.s]; });
+  await page.mouse.click(onVariable[0], onVariable[1]);
+  check("a click on a variable keeps the pinned loop", await page.evaluate(() => pinnedLoop === loops[0] && selected === nodes[0]));
+  await page.evaluate(() => pinLoop(null));
 
   // Every control changes the state it names, and nothing leaves the page (FR-017, FR-019).
   for (const [id, key, value] of [["speed", "speed", 2], ["gain", "gain", 5], ["delay", "delay", 3], ["tau", "tau", 1], ["density", "density", 2]]) {
@@ -208,6 +260,35 @@ const steps = (page, n) => page.evaluate(n => { running = false; for (let i = 0;
   const frame = await page.evaluate(() => new Promise(done => { const times = []; let last = performance.now(); const tick = now => { times.push(now - last); last = now; times.length < 90 ? requestAnimationFrame(tick) : done(times.slice(30).reduce((a, b) => a + b, 0) / 60); }; requestAnimationFrame(tick); }));
   console.log(`     200 variables and 600 links: ${frame.toFixed(1)} ms a frame`);
   check(`the large page keeps ${frameLimit} ms a frame`, frame <= frameLimit && errors.length === 0, `${frame.toFixed(1)} ms ${errors.join()}`);
+  await page.context().close();
+}
+{
+  // A variable's caption stays readable at every heat (etalii.adp spec 074, FR-035 (g)): the prototype switched to dark
+  // ink at a fixed heat of 0.8, which left dark captions on mid-brown fills just above it. The page is drawn at each
+  // heat, the ink of each caption is read from the canvas calls, and its contrast with the variable's fill is measured.
+  const { page } = await open(SMALL);
+  const worst = await page.evaluate(() => {
+    running = false;
+    const lum = c => c.map(v => (v /= 255) <= .03928 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4).reduce((s, v, k) => s + v * [.2126, .7152, .0722][k], 0);
+    const hex = t => [1, 3, 5].map(i => parseInt(t.slice(i, i + 2), 16));
+    const captions = new Set(nodes.flatMap(n => n.lines)), inks = [], fillText = g.fillText;
+    g.fillText = function (text, ...rest) { if (captions.has(text)) inks.push(this.fillStyle); return fillText.call(this, text, ...rest); };
+    let lowest = { contrast: Infinity };
+    for (let k = 0; k <= 100; k += 1) {
+      const heat = k / 100;
+      nodes.forEach(n => { n.heat = heat; });
+      inks.length = 0;
+      drawGraph();
+      const fill = heatRGB(heat).map((v, i) => v * 0.55 + [31, 42, 56][i] * 0.45);
+      for (const ink of inks) {
+        const [a, b] = [lum(fill), lum(hex(ink))].sort((x, y) => y - x), contrast = (a + .05) / (b + .05);
+        if (contrast < lowest.contrast) lowest = { contrast, heat, ink };
+      }
+    }
+    g.fillText = fillText;
+    return lowest;
+  });
+  check("every caption contrasts at least 3.9:1 with its variable", worst.contrast >= 3.9, JSON.stringify(worst));
   await page.context().close();
 }
 {

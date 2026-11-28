@@ -210,6 +210,9 @@ fn lacking(required: &Json, reason: &str) -> Finding {
 }
 
 /// The arguments of a layout that say what the host gives the capability, rather than being passed on to it.
+/// Sizes by node id: a width and a height.
+type Sizes = HashMap<String, (f64, f64)>;
+
 const PLACED_BY_HOST: [&str; 3] = ["boundary", "edges", "sequence"];
 
 /// The layout a description names by a capability (ATD §8.8): the capability and its arguments.
@@ -217,6 +220,14 @@ const PLACED_BY_HOST: [&str; 3] = ["boundary", "edges", "sequence"];
 struct CapabilityLayout {
     capability: String,
     arguments: serde_json::Map<String, Json>,
+}
+
+/// DISL's standard `layered` layout, left to right (DISL §10.3): its gaps between the nodes of a layer and between
+/// layers.
+#[derive(Debug, Clone, Copy)]
+struct LayeredLayout {
+    node: f64,
+    layer: f64,
 }
 
 /// DISL's standard `tidyTree` (DISL §10.3), run by the capability `layout.tidyTree`'s code: its gaps, and the rows the
@@ -239,6 +250,8 @@ struct ScaledPlacement {
     opposite: Option<(ScaledAxis, ScaledAxis)>,
     /// The second point's axis of each of x and y where the placement states one (`x2`, `y2`).
     seconds: Vec<(bool, ScaledAxis)>,
+    /// Whether the point is the node's centre (`anchor: center`), rather than its top-left.
+    centred: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -257,6 +270,37 @@ struct ScaledAxis {
     whole: bool,
     /// The values the axis runs between, where it runs from its maximum to its minimum (`reversed`): their sum.
     reversed: Option<f64>,
+    /// Whether the axis holds instants (`valueType: datetime` or `date`, DISL section 5.5): a value is drawn at the
+    /// seconds it is after the axis's origin, one canvas unit a second.
+    instants: bool,
+}
+
+/// The seconds since 1970-01-01T00:00:00Z of an instant as a time axis reads one (DISL section 5.5), at face value: the
+/// forms the core's instants read; none for any other text.
+fn seconds_of(text: &str) -> Option<f64> {
+    use adp_disl::expressions::instants;
+    instants::parse(text.trim().trim_matches(['"', '\''])).map(|ticks| ticks as f64 / instants::TICKS_PER_SECOND as f64)
+}
+
+/// The text of the instant `seconds` after the epoch, written as finely as `written` was: a date, at the start of its
+/// day, or a date and a time to the second, the second rounded half to even.
+fn instant_text(seconds: f64, written: &str) -> String {
+    use adp_disl::expressions::instants::{self, Precision, TICKS_PER_DAY, TICKS_PER_SECOND};
+    let ticks = seconds.round_ties_even() as i64 * TICKS_PER_SECOND;
+    let (year, month, day) = instants::civil_from_days(ticks.div_euclid(TICKS_PER_DAY));
+    let date = format!("{year:04}-{month:02}-{day:02}");
+    match Precision::of(written) {
+        Precision::Date => date,
+        Precision::DateTime => {
+            let seconds = ticks.rem_euclid(TICKS_PER_DAY) / TICKS_PER_SECOND;
+            format!(
+                "{date}T{:02}:{:02}:{:02}",
+                seconds / 3600,
+                seconds / 60 % 60,
+                seconds % 60
+            )
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -307,6 +351,17 @@ impl ScaledAxis {
     fn canvas(&self, element: &DislElement) -> f64 {
         // An absent value is drawn at canvas 0, as an attribute that is never set is no value of the axis.
         let set = element.attributes().get(&self.attribute).is_some_and(|v| !v.is_null());
+        if self.instants {
+            let value = element.value_of(&self.attribute);
+            let text = match &value {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            return match seconds_of(&text) {
+                Some(seconds) if set => seconds + self.offset - self.origin,
+                _ => 0.0,
+            };
+        }
         match element.value_of(&self.attribute).as_number() {
             Some(value) if set => self.at(element, value),
             _ => 0.0,
@@ -321,6 +376,14 @@ impl ScaledAxis {
     /// The value a canvas coordinate means along this axis for `element`'s diagram: the nearest whole one on a whole
     /// axis, and a month on a time axis.
     fn value(&self, element: &DislElement, canvas: f64) -> Value {
+        if self.instants {
+            // An instant, written as finely as the value it replaces.
+            let written = match element.value_of(&self.attribute) {
+                Value::String(text) => text,
+                other => other.to_string(),
+            };
+            return Value::String(instant_text(canvas - self.offset + self.origin, &written));
+        }
         if let Some(time) = &self.time {
             // A whole step of the unit from the origin, halves away from zero (the axis's calendar snapping).
             let months = time.size / self.units(element);
@@ -349,6 +412,7 @@ fn axis_of(specification: &Json, name: &str) -> Option<ScaledAxis> {
     Some(ScaledAxis {
         attribute: String::new(),
         origin: match &axis["origin"] {
+            Json::String(text) if is_instants(axis) => seconds_of(text).unwrap_or(0.0),
             Json::String(text) => adp_disl::expressions::year_month::parse(text).map_or(0.0, |m| m as f64),
             other => other.as_f64().unwrap_or(0.0),
         },
@@ -363,9 +427,15 @@ fn axis_of(specification: &Json, name: &str) -> Option<ScaledAxis> {
             size: scale["size"].as_f64().unwrap_or(1.0),
         }),
         scale: axis["scale"].as_f64().filter(|s| *s != 0.0).unwrap_or(1.0),
-        whole: false,
+        whole: axis["precision"].as_i64() == Some(0),
         reversed: None,
+        instants: is_instants(axis),
     })
+}
+
+/// Whether an axis holds instants (`valueType: datetime` or `date`).
+fn is_instants(axis: &Json) -> bool {
+    matches!(axis["valueType"].as_str(), Some("datetime" | "date"))
 }
 
 /// The placements of the description's node types that have an axis with a `scale` of its own; a placement on axes
@@ -386,6 +456,7 @@ fn scaled_placements(specification: &Json) -> HashMap<String, ScaledPlacement> {
             size: scale["size"].as_f64().unwrap_or(1.0),
         });
         let origin = match &axis["origin"] {
+            Json::String(text) if is_instants(axis) => seconds_of(text).unwrap_or(0.0),
             Json::String(text) => adp_disl::expressions::year_month::parse(text).map_or(0.0, |m| m as f64),
             other => other.as_f64().unwrap_or(0.0),
         };
@@ -398,6 +469,7 @@ fn scaled_placements(specification: &Json) -> HashMap<String, ScaledPlacement> {
             whole: axis["precision"].as_i64() == Some(0),
             reversed: (axis["reversed"] == true)
                 .then(|| axis["min"].as_f64().unwrap_or(0.0) + axis["max"].as_f64().unwrap_or(0.0)),
+            instants: is_instants(axis),
         })
     };
     let default = coordinates["default"].as_str().unwrap_or_default();
@@ -416,6 +488,7 @@ fn scaled_placements(specification: &Json) -> HashMap<String, ScaledPlacement> {
                     .into_iter()
                     .filter_map(|(on_x, name)| Some((on_x, axis(placement, system, name)?)))
                     .collect(),
+                centred: placement["anchor"] == "center",
             };
             let scales = |axis: &ScaledAxis| axis.scale != 1.0 || axis.time.is_some() || axis.origin != 0.0;
             (scales(&scaled.x) || scales(&scaled.y)).then(|| (name.clone(), scaled))
@@ -440,6 +513,24 @@ pub struct RuntimeModule {
     initial_view: serde_json::Map<String, Json>,
     /// The view state `view` actions set, by document and element, over the initial one.
     views: RefCell<HashMap<(PathBuf, String), Map>>,
+    /// Where pinned positions are kept in the body (DISL section 11.6, `view.bind.pinned`).
+    pinned: Option<crate::view_bind::PinnedBind>,
+    /// Where group states are kept in the body (DISL 0.11, `view.bind.groups`).
+    groups: Option<crate::view_bind::GroupsBind>,
+    /// Where kept filters' values are kept in the body (DISL 0.4, `view.bind.filters`).
+    filters: Option<crate::view_bind::FiltersBind>,
+    /// DISL's `force` layout with `tiers` (DISL section 10.4): the rings from the centre outwards.
+    force: Option<Vec<Vec<String>>>,
+    /// DISL's standard `layered` layout, left to right (DISL section 10.3).
+    layered: Option<LayeredLayout>,
+    /// The force layout's last placements, by document, with the reading they were made for: a live change starts
+    /// from them (DISL section 10.4, "little movement").
+    forced: RefCell<HashMap<PathBuf, (u64, adp_layout::Placements)>>,
+    /// The sizes the layout capability last gave the nodes it resizes, by document and then by node id.
+    resized: RefCell<HashMap<PathBuf, Sizes>>,
+    /// Whether a drop from the toolbox pins the new node (DISL section 10.4, "a drag pins"): `respect: pinned` with a
+    /// `trigger` other than `manual`.
+    drop_pins: bool,
 }
 
 impl std::fmt::Debug for RuntimeModule {
@@ -498,6 +589,34 @@ impl RuntimeModule {
                 .filter(|(x, y)| x.time.is_some() || y.time.is_some() || x.scale != 1.0 || y.scale != 1.0),
             initial_view,
             views: RefCell::default(),
+            pinned: crate::view_bind::PinnedBind::of(specification),
+            groups: crate::view_bind::GroupsBind::of(specification),
+            filters: crate::view_bind::FiltersBind::of(specification),
+            force: specification.pointer("/layout").and_then(|layout| {
+                let algorithm = &layout["algorithms"][layout["default"].as_str()?];
+                (algorithm["algorithm"] == "force").then(|| {
+                    algorithm["force"]["tiers"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|tier| match tier {
+                            Json::Array(types) => types.iter().filter_map(Json::as_str).map(str::to_owned).collect(),
+                            other => other.as_str().map(|t| vec![t.to_owned()]).unwrap_or_default(),
+                        })
+                        .collect()
+                })
+            }),
+            forced: RefCell::default(),
+            layered: specification.pointer("/layout").and_then(|layout| {
+                let algorithm = &layout["algorithms"][layout["default"].as_str()?];
+                (algorithm["algorithm"] == "layered" && algorithm["direction"] == "right").then(|| LayeredLayout {
+                    node: algorithm["spacing"]["node"].as_f64().unwrap_or(32.0),
+                    layer: algorithm["spacing"]["layer"].as_f64().unwrap_or(80.0),
+                })
+            }),
+            resized: RefCell::default(),
+            drop_pins: specification.pointer("/layout/respect").and_then(Json::as_str) == Some("pinned")
+                && specification.pointer("/layout/trigger").and_then(Json::as_str) != Some("manual"),
         }
     }
 
@@ -537,7 +656,8 @@ impl RuntimeModule {
     /// The fixed size a node's notation states, else the size it is measured at.
     fn stated_size(element: &DislElement) -> (f64, f64) {
         let specification = element.diagram().specification();
-        let fixed = &specification.root()["notation"]["nodes"][element.type_name()]["size"]["fixed"];
+        let notation = adp_scene::notation::compile::node_notation(&specification, &element.type_name());
+        let fixed = &notation["size"]["fixed"];
         match (fixed[0].as_f64(), fixed[1].as_f64()) {
             (Some(width), Some(height)) => (width, height),
             _ => Self::size(&specification, element),
@@ -550,7 +670,7 @@ impl RuntimeModule {
     /// wrapped one as many as it takes at that width.
     fn fitted(specification: &DislSpecification, element: &DislElement) -> Option<(f64, f64)> {
         let root = specification.root();
-        let node = &root["notation"]["nodes"][element.type_name()];
+        let node = &adp_scene::notation::compile::node_notation(specification, &element.type_name());
         let size = &node["size"];
         // `fitWidth` fits the width alone, its height the stated one (DISL section 6.6).
         let fit_width = size["autoSize"] == "fitWidth";
@@ -558,13 +678,21 @@ impl RuntimeModule {
             return None;
         }
         let styles = &root["notation"]["styles"];
+        // A style named, or stated in place over the one it extends.
         let setting = |pick: &dyn Fn(&Json) -> Option<f64>| {
-            let mut name = node["style"].as_str();
-            while let Some(style) = name.map(|n| &styles[n]) {
-                if let Some(found) = pick(style) {
+            let mut style = match &node["style"] {
+                Json::String(name) => Some(&styles[name.as_str()]),
+                Json::Object(_) => Some(&node["style"]),
+                _ => None,
+            };
+            while let Some(found_style) = style.filter(|s| !s.is_null()) {
+                if let Some(found) = pick(found_style) {
                     return Some(found);
                 }
-                name = style["extends"].as_str().or_else(|| style["extends"][0].as_str());
+                style = found_style["extends"]
+                    .as_str()
+                    .or_else(|| found_style["extends"][0].as_str())
+                    .map(|n| &styles[n]);
             }
             None
         };
@@ -578,8 +706,15 @@ impl RuntimeModule {
         let mut widest: f64 = 0.0;
         let mut wrapped = Vec::new();
         let mut lines = 0.0;
-        for label in node["labels"].as_array().into_iter().flatten() {
-            let text = Self::evaluate(specification, element, &label["text"]).map_or(String::new(), |v| match v {
+        // A label drawn outside the node (`outside-top`, a frame's title) takes no room in it.
+        let inside = |label: &&Json| !label["position"].as_str().is_some_and(|p| p.starts_with("outside"));
+        for label in node["labels"].as_array().into_iter().flatten().filter(inside) {
+            // A label bound to an attribute (`label @name`) reads its value.
+            let value = match label["text"]["attribute"].as_str() {
+                Some(attribute) => Some(element.value_of(attribute)),
+                None => Self::evaluate(specification, element, &label["text"]),
+            };
+            let text = value.map_or(String::new(), |v| match v {
                 Value::String(text) => text,
                 other => other.to_string(),
             });
@@ -608,10 +743,19 @@ impl RuntimeModule {
 
     /// A node's size, as it fits its content, else as its notation's `size` states it, else its `min`.
     fn size(specification: &DislSpecification, element: &DislElement) -> (f64, f64) {
+        let (width, height) = Self::exact_size(specification, element);
+        let round = crate::capabilities::two_sided_tree::round2;
+        (round(width), round(height))
+    }
+
+    /// [`Self::size`] as its expressions give it, unrounded: what a capability that measures by the drawn sizes
+    /// themselves is given (a Sankey bar's height, which its stacked bands must fill exactly).
+    fn exact_size(specification: &DislSpecification, element: &DislElement) -> (f64, f64) {
         if let Some(fitted) = Self::fitted(specification, element) {
             return fitted;
         }
-        let size = &specification.root()["notation"]["nodes"][element.type_name()]["size"];
+        let notation = adp_scene::notation::compile::node_notation(specification, &element.type_name());
+        let size = &notation["size"];
         // The size a node is drawn at unless it says otherwise (`default`, DISL section 6.6), else its minimum.
         let min = |i: usize| {
             size["default"][i]
@@ -625,13 +769,404 @@ impl RuntimeModule {
                 .and_then(|v| v.as_number())
                 .unwrap_or(fallback)
         };
-        // In the canvas's units, rounded to 0.01, as a capability's input is (ATD §2.4, its fixtures).
-        let round = crate::capabilities::two_sided_tree::round2;
-        (round(measure("width", min(0))), round(measure("height", min(1))))
+        (measure("width", min(0)), measure("height", min(1)))
     }
 }
 
 impl RuntimeModule {
+    /// DISL's `force` layout with `tiers` (DISL section 10.4), by the core's tiered force layout: the centre of every
+    /// node the view shows, a pinned one at its stored position and a fixed point for the others; a change of the
+    /// reading starts from the last placements.
+    fn force_positions(&self, tiers: &[Vec<String>], document: &DiagramDocument) -> HashMap<String, (f64, f64)> {
+        use adp_layout::{LayoutAlgorithm, LayoutConnection, LayoutDefinition, LayoutElement, LayoutInput, LayoutMode};
+        use std::hash::{Hash, Hasher};
+        let specification = document.tool().definition.specification();
+        let diagram = &document.model().diagram;
+        let pinned = self
+            .pinned
+            .as_ref()
+            .map(|bind| bind.positions(document))
+            .unwrap_or_else(|| document.authored_positions());
+        let shown: Vec<DislElement> = diagram
+            .shown_in(&specification.default_viewpoint())
+            .into_iter()
+            .filter(|element| !element.is_relation() && element.parent().is_none())
+            .collect();
+        let ids: std::collections::HashSet<String> = shown.iter().map(DislElement::id).collect();
+        let input = LayoutInput {
+            elements: shown
+                .iter()
+                .map(|element| {
+                    let (width, height) = Self::size(specification, element);
+                    let at = pinned.get(&element.id());
+                    LayoutElement {
+                        element_type: Some(element.type_name()),
+                        pinned: at.is_some(),
+                        ..LayoutElement::new(
+                            element.id(),
+                            at.map_or(0.0, |p| p.0),
+                            at.map_or(0.0, |p| p.1),
+                            width,
+                            height,
+                        )
+                    }
+                })
+                .collect(),
+            connections: diagram
+                .relations()
+                .into_iter()
+                .filter_map(|relation| Some((relation.source()?.id(), relation.target()?.id())))
+                .filter(|(from, to)| ids.contains(from) && ids.contains(to))
+                .map(|(from, to)| LayoutConnection::new(from, to))
+                .collect(),
+        };
+        // Each reading of the body is a live change the layout starts again from, whatever it changed.
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        document.body_bytes().hash(&mut hasher);
+        let reading = hasher.finish();
+        let key = document.body_path().to_path_buf();
+        let mut forced = self.forced.borrow_mut();
+        let placements = match forced.get(&key) {
+            Some((made_for, placements)) if *made_for == reading => placements.clone(),
+            previous => {
+                let definition = LayoutDefinition {
+                    tiers: tiers.to_vec(),
+                    ..LayoutDefinition::with_modes(&[LayoutMode::TieredForce])
+                };
+                let previous = previous.map(|(_, placements)| placements.clone());
+                let placements = adp_layout::TieredForceLayout
+                    .place(&input, &definition, previous.as_ref())
+                    .unwrap_or_default();
+                forced.insert(key, (reading, placements.clone()));
+                placements
+            }
+        };
+        let mut positions: HashMap<String, (f64, f64)> =
+            placements.into_iter().map(|(id, p)| (id, (p.x, p.y))).collect();
+        for (id, at) in pinned {
+            if ids.contains(&id) {
+                positions.insert(id, at);
+            }
+        }
+        positions
+    }
+
+    /// Where every node stands by DISL's `layered` layout left to right, its centre: the nodes at the top of
+    /// the diagram, and inside an open container the nodes it holds by the algorithm `layout.containers` names for its
+    /// type, the container grown to them by its padding and header (DISL sections 6.7 and 10.3). A closed container
+    /// holds nothing drawn.
+    fn layered_positions(&self, layered: &LayeredLayout, document: &DiagramDocument) -> HashMap<String, (f64, f64)> {
+        let specification = document.tool().definition.specification();
+        let diagram = &document.model().diagram;
+        let roots: Vec<DislElement> = diagram.nodes().into_iter().filter(|n| n.parent().is_none()).collect();
+        let mut positions = HashMap::new();
+        let mut sizes = HashMap::new();
+        self.layer(
+            specification,
+            document,
+            &roots,
+            *layered,
+            (0.0, 0.0),
+            &mut positions,
+            &mut sizes,
+        );
+        self.resized
+            .borrow_mut()
+            .insert(document.body_path().to_path_buf(), sizes);
+        positions
+    }
+
+    /// `nodes` laid out in layers from `origin`, each at its size, an open container first laid out inside; returns the
+    /// extent they take.
+    #[allow(clippy::too_many_arguments)]
+    fn layer(
+        &self,
+        specification: &DislSpecification,
+        document: &DiagramDocument,
+        nodes: &[DislElement],
+        layered: LayeredLayout,
+        origin: (f64, f64),
+        positions: &mut HashMap<String, (f64, f64)>,
+        sizes: &mut Sizes,
+    ) -> (f64, f64) {
+        let index: HashMap<String, usize> = nodes.iter().enumerate().map(|(i, n)| (n.id(), i)).collect();
+        let mut edges: Vec<(usize, usize)> = Vec::new();
+        for relation in document.model().diagram.relations() {
+            let (Some(source), Some(target)) = (relation.source(), relation.target()) else {
+                continue;
+            };
+            if let (Some(&s), Some(&t)) = (index.get(&source.id()), index.get(&target.id()))
+                && s != t
+                && !edges.contains(&(s, t))
+            {
+                edges.push((s, t));
+            }
+        }
+        // The edges that close a cycle, found by a walk in the model's order, are left out.
+        fn visit(n: usize, edges: &[(usize, usize)], state: &mut [u8], kept: &mut Vec<(usize, usize)>) {
+            state[n] = 1;
+            for &(s, t) in edges.iter().filter(|(s, _)| *s == n) {
+                match state[t] {
+                    0 => {
+                        kept.push((s, t));
+                        visit(t, edges, state, kept);
+                    }
+                    2 => kept.push((s, t)),
+                    _ => {}
+                }
+            }
+            state[n] = 2;
+        }
+        let mut state = vec![0u8; nodes.len()];
+        let mut kept = Vec::new();
+        for n in 0..nodes.len() {
+            if state[n] == 0 {
+                visit(n, &edges, &mut state, &mut kept);
+            }
+        }
+        let mut layer = vec![0usize; nodes.len()];
+        for _ in 0..nodes.len() {
+            let mut changed = false;
+            for &(s, t) in &kept {
+                if layer[t] < layer[s] + 1 {
+                    layer[t] = layer[s] + 1;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // An open container's size: what it holds, laid out at its padding below its header, else its own size.
+        let size_of =
+            |node: &DislElement, positions: &mut HashMap<String, (f64, f64)>, sizes: &mut Sizes, at: (f64, f64)| {
+                let own = Self::size(specification, node);
+                let notation = adp_scene::notation::compile::node_notation(specification, &node.type_name());
+                let container = &notation["container"];
+                let open = !self
+                    .view_of(document, node)
+                    .and_then(|v| v.get("collapsed").and_then(Value::as_bool))
+                    .unwrap_or(false);
+                let children = node.children();
+                if container.is_null() || !open || children.is_empty() {
+                    sizes.insert(node.id(), own);
+                    return own;
+                }
+                let padding = container["padding"].as_f64().unwrap_or(0.0);
+                let header = container["header"]["size"].as_f64().unwrap_or(0.0);
+                let inner = specification.root()["layout"]["containers"][node.type_name().as_str()]
+                    .as_str()
+                    .and_then(|name| specification.root()["layout"]["algorithms"].get(name))
+                    .map_or(layered, |a| LayeredLayout {
+                        node: a["spacing"]["node"].as_f64().unwrap_or(layered.node),
+                        layer: a["spacing"]["layer"].as_f64().unwrap_or(layered.layer),
+                    });
+                let (w, h) = self.layer(
+                    specification,
+                    document,
+                    &children,
+                    inner,
+                    (at.0 + padding, at.1 + header + padding),
+                    positions,
+                    sizes,
+                );
+                let grown = ((w + 2.0 * padding).max(own.0), (h + header + 2.0 * padding).max(own.1));
+                sizes.insert(node.id(), grown);
+                grown
+            };
+        let layers = layer.iter().max().map_or(0, |l| l + 1);
+        let (mut x, mut bottom) = (origin.0, origin.1);
+        for l in 0..layers {
+            let members: Vec<usize> = (0..nodes.len()).filter(|i| layer[*i] == l).collect();
+            let mut widest: f64 = 0.0;
+            let mut y = origin.1;
+            for i in members {
+                let (width, height) = size_of(&nodes[i], positions, sizes, (x, y));
+                // Its centre, as every layout of this host gives it, drawn at the size laid out.
+                positions.insert(nodes[i].id(), (x + width / 2.0, y + height / 2.0));
+                widest = widest.max(width);
+                bottom = bottom.max(y + height);
+                y += height + layered.node;
+            }
+            x += widest + layered.layer;
+        }
+        ((x - layered.layer - origin.0).max(0.0), bottom - origin.1)
+    }
+
+    /// A `layout` action whose capability chooses each node's row (`layout.rowPacking`): the row written as the
+    /// attribute the node's placement keeps along y, for every node the capability places whose row changes. A node
+    /// the description gives no `left` is not one of them. None where no node is placed on an axis with an attribute.
+    fn rowed(
+        &self,
+        specification: &DislSpecification,
+        layout: &dyn crate::capabilities::LayoutCapability,
+        input: &Json,
+        args: &Json,
+        diagram: &adp_disl::DislDiagram,
+    ) -> Option<Result<Vec<adp_disl::DislChange>, String>> {
+        let mut input = input.clone();
+        // Each item is one row tall and in the order the model holds it.
+        if let Some(nodes) = input["nodes"].as_array_mut() {
+            nodes.retain(|n| n["attributes"].get("left").is_some());
+            for (order, node) in nodes.iter_mut().enumerate() {
+                node["height"] = json!(1);
+                node["order"] = json!(order);
+            }
+        }
+        let placed = match layout.place(&input, args) {
+            Ok(placed) => placed,
+            Err(reason) => return Some(Err(reason)),
+        };
+        let mut changes = Vec::new();
+        for (id, _, y) in placed {
+            let element = diagram.element_by_id(&id)?;
+            let along_y = &self.scaled.get(&element.type_name())?.y;
+            let row = Value::Int(y.round() as i64);
+            if element.value_of(&along_y.attribute).as_number() == row.as_number() {
+                continue;
+            }
+            let type_name = element.type_name();
+            let stored = adp_disl::behavior::write::stored_form(specification, &type_name, &along_y.attribute, &row);
+            changes.push(adp_disl::DislChange::Set {
+                element_id: id,
+                type_name,
+                attributes: [(along_y.attribute.clone(), stored)].into_iter().collect(),
+            });
+        }
+        Some(Ok(changes))
+    }
+
+    /// A `layout` action whose capability orders the nodes rather than placing them (`layout.crossingOrder`, whose
+    /// values give each node its `rank` in its column): the order written as moves of the entries, each column's nodes
+    /// taking the places that column's nodes held, in their new order, so that a document listing its nodes column by
+    /// column, or interleaved, keeps its shape. None for a capability that gives no rank.
+    fn ordered(
+        &self,
+        specification: &DislSpecification,
+        capability: &str,
+        diagram: &adp_disl::DislDiagram,
+    ) -> Option<Result<Vec<adp_disl::DislChange>, String>> {
+        let layout = self.capabilities.layout(capability)?;
+        let wanted = format!("capability:{capability}");
+        let arguments = specification.root()["layout"]["algorithms"]
+            .as_object()?
+            .values()
+            .find(|a| a["algorithm"] == wanted.as_str())?["x-arguments"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        let evaluated = |element: &DislElement| {
+            let mut attributes = serde_json::Map::new();
+            for (key, value) in arguments.iter().filter(|(_, value)| value.get("cel").is_some()) {
+                if let Some(evaluated) = Self::evaluate(specification, element, value)
+                    && !evaluated.is_null()
+                {
+                    attributes.insert(key.clone(), json!(evaluated.to_string()));
+                }
+            }
+            attributes
+        };
+        let args: serde_json::Map<String, Json> = arguments
+            .iter()
+            .filter(|(_, value)| value.get("cel").is_none())
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect();
+        let roots: Vec<DislElement> = diagram.nodes().into_iter().filter(|n| n.parent().is_none()).collect();
+        let nodes: Vec<Json> = roots
+            .iter()
+            .map(|n| {
+                let (width, height) = Self::size(specification, n);
+                json!({ "id": n.id(), "width": width, "height": height, "attributes": evaluated(n) })
+            })
+            .collect();
+        let edges: Vec<Json> = diagram
+            .relations()
+            .into_iter()
+            .filter(|r| !r.is_derived())
+            .filter_map(|r| {
+                Some(json!({
+                    "id": r.id(), "source": r.source()?.id(), "target": r.target()?.id(), "attributes": evaluated(&r),
+                }))
+            })
+            .collect();
+        let input = json!({ "nodes": nodes, "edges": edges });
+        let values = match layout.values(&input, &Json::Object(args.clone())) {
+            Ok(values) => values,
+            Err(reason) => return Some(Err(reason)),
+        };
+        let rank: HashMap<String, f64> = values
+            .into_iter()
+            .filter_map(|(id, named)| Some((id, named.into_iter().find(|(name, _)| name == "rank")?.1)))
+            .collect();
+        if rank.is_empty() {
+            return self.rowed(
+                specification,
+                layout.as_ref(),
+                &input,
+                &Json::Object(args.clone()),
+                diagram,
+            );
+        }
+        let column: HashMap<String, String> = nodes
+            .iter()
+            .filter_map(|n| {
+                Some((
+                    n["id"].as_str()?.to_owned(),
+                    n["attributes"]["column"].as_str()?.to_owned(),
+                ))
+            })
+            .collect();
+        // The ranked nodes in the document's order, and the order they are to take: each one's place goes to the next
+        // node of its column by rank.
+        let mut current: Vec<String> = roots
+            .iter()
+            .map(DislElement::id)
+            .filter(|id| rank.contains_key(id))
+            .collect();
+        let mut queues: HashMap<&str, Vec<&String>> = HashMap::new();
+        for id in &current {
+            queues.entry(column[id].as_str()).or_default().push(id);
+        }
+        for queue in queues.values_mut() {
+            queue.sort_by(|a, b| rank[*a].total_cmp(&rank[*b]));
+            queue.reverse();
+        }
+        let target: Vec<String> = current
+            .iter()
+            .map(|id| {
+                queues
+                    .get_mut(column[id].as_str())
+                    .and_then(Vec::pop)
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect();
+        // Each move puts a node directly before the one that holds its place now, among every node at the top of the
+        // document, as the moves before it left them.
+        let mut siblings: Vec<String> = roots.iter().map(DislElement::id).collect();
+        let mut changes = Vec::new();
+        for (index, id) in target.iter().enumerate() {
+            if current[index] == *id {
+                continue;
+            }
+            let anchor = current[index].clone();
+            let at = siblings.iter().position(|s| *s == anchor)?;
+            changes.push(adp_disl::DislChange::Reparent {
+                element_id: id.clone(),
+                parent_id: None,
+                index: at as i64,
+            });
+            let from = siblings.iter().position(|s| s == id)?;
+            let moved = siblings.remove(from);
+            let at = siblings.iter().position(|s| *s == anchor)?;
+            siblings.insert(at, moved);
+            let from = current.iter().position(|s| s == id)?;
+            let moved = current.remove(from);
+            current.insert(index, moved);
+        }
+        Some(Ok(changes))
+    }
+
     /// DISL's standard `rows` (DISL §10.2), run by the shared row packing the hype cycle graph's module arranged with
     /// (`adp-layout`'s `row_packing`, etalii.adp spec 076, T045): each element of a type `extent` names, across from its
     /// `from` to its `to` and as many rows tall as `rows` says, evaluated with `x`, `x2`, `width` and `height` of where
@@ -787,9 +1322,31 @@ impl DiagramModule for RuntimeModule {
                 (y2.canvas(element) - placement.y.canvas(element)).abs(),
             ));
         }
+        // A point that is the node's centre places the node around it, at its stated size (a Wardley map's component).
+        if self
+            .scaled
+            .get(&element.type_name())
+            .is_some_and(|placement| placement.centred)
+        {
+            return Some(Self::stated_size(element));
+        }
+        // A node its layout resized is drawn at the size the layout gave it.
+        if let Some(size) = self
+            .resized
+            .borrow()
+            .get(document.body_path())
+            .and_then(|sizes| sizes.get(&element.id()))
+        {
+            return Some(*size);
+        }
         let specification = document.tool().definition.specification();
+        // A node the force layout places is placed by its centre, at the size its notation gives it.
+        if self.force.is_some() && !element.is_relation() {
+            return Some(Self::size(specification, element));
+        }
         // A size bound to the element's values, or fixed (DISL section 6.6).
-        let bound = &specification.root()["notation"]["nodes"][element.type_name()]["size"];
+        let notation = adp_scene::notation::compile::node_notation(specification, &element.type_name());
+        let bound = &notation["size"];
         let sized = self
             .layout
             .as_ref()
@@ -800,8 +1357,10 @@ impl DiagramModule for RuntimeModule {
         Self::fitted(specification, element)
             .filter(|_| fits_content)
             .or_else(|| {
-                let stated =
-                    bound.get("width").is_some() || bound.get("height").is_some() || bound.get("fixed").is_some();
+                // A default size is stated too: a supply chain's empty group is drawn at it, where the layout placed it.
+                let stated = ["width", "height", "fixed", "default"]
+                    .iter()
+                    .any(|key| bound.get(*key).is_some());
                 (sized && stated).then(|| Self::stated_size(element))
             })
     }
@@ -823,26 +1382,50 @@ impl DiagramModule for RuntimeModule {
     /// What a gesture to a canvas point writes of a node on an axis with a `scale`: the values the point means.
     fn placement(&self, element: &DislElement, x: f64, y: f64) -> Option<Result<ModulePlacement, String>> {
         let placement = self.scaled.get(&element.type_name())?;
+        // A gesture places a node by its top-left; a node whose point is its centre is placed around it.
+        let (x, y) = if placement.centred {
+            let (width, height) = Self::stated_size(element);
+            (x + width / 2.0, y + height / 2.0)
+        } else {
+            (x, y)
+        };
         let specification = element.diagram().specification();
-        let canvas = |axis: &ScaledAxis, value: &Value| axis.at(element, value.as_number().unwrap_or_default());
-        let bounds =
-            |x: f64, y: f64| -> Map { [("x", Value::Double(x)), ("y", Value::Double(y))].into_iter().collect() };
+        // Where a value stands on the canvas: an instant at its seconds, any other value by the axis's scale.
+        let canvas = |axis: &ScaledAxis, value: &Value| match value {
+            Value::String(text) if axis.instants => seconds_of(text).map_or(0.0, |s| s + axis.offset - axis.origin),
+            other => axis.at(element, other.as_number().unwrap_or_default()),
+        };
         let (new_x, new_y) = (placement.x.value(element, x), placement.y.value(element, y));
         let mut values = vec![
             (placement.x.attribute.clone(), new_x.clone()),
             (placement.y.attribute.clone(), new_y.clone()),
         ];
-        // A node drawn between two points keeps its extent: its second point moves as far as its first.
-        {
-            for (on_x, second) in &placement.seconds {
-                let (first, moved) = if *on_x {
-                    (&placement.x, &new_x)
-                } else {
-                    (&placement.y, &new_y)
+        // A node drawn between two points keeps its extent: its second point moves as far as its first. Where its
+        // second point along x ends up is its bounds' `x2` (a period's end, which a constraint holds after its begin).
+        let mut x2 = (None, None);
+        for (on_x, second) in &placement.seconds {
+            let (first, moved) = if *on_x {
+                (&placement.x, &new_x)
+            } else {
+                (&placement.y, &new_y)
+            };
+            if second.attribute == first.attribute {
+                continue;
+            }
+            let was = second.canvas(element);
+            let mut now = was;
+            if second.instants {
+                let delta = canvas(first, moved) - first.canvas(element);
+                let written = match element.value_of(&second.attribute) {
+                    Value::String(text) => text,
+                    _ => String::new(),
                 };
-                if second.attribute == first.attribute {
-                    continue;
+                if let Some(end) = seconds_of(&written) {
+                    let value = Value::String(instant_text(end + delta, &written));
+                    now = canvas(second, &value);
+                    values.push((second.attribute.clone(), value));
                 }
+            } else {
                 let old = element.value_of(&first.attribute).as_number().unwrap_or_default();
                 let delta = moved.as_number().unwrap_or_default() - old;
                 if let Some(end) = element.value_of(&second.attribute).as_number() {
@@ -851,14 +1434,27 @@ impl DiagramModule for RuntimeModule {
                     } else {
                         Value::Double(end + delta)
                     };
+                    now = canvas(second, &value);
                     values.push((second.attribute.clone(), value));
                 }
             }
+            if *on_x {
+                x2 = (Some(was), Some(now));
+            }
         }
-        let new_bounds = bounds(canvas(&placement.x, &new_x), canvas(&placement.y, &new_y));
+        let bounds = |x: f64, y: f64, x2: Option<f64>| -> Map {
+            let mut bounds: Map = [("x", Value::Double(x)), ("y", Value::Double(y))].into_iter().collect();
+            if let Some(x2) = x2 {
+                bounds.insert("x2", Value::Double(x2));
+            }
+            bounds
+        };
+        let new_bounds = bounds(canvas(&placement.x, &new_x), canvas(&placement.y, &new_y), x2.1);
         let type_name = element.type_name();
+        // A value the move leaves as it was written is not written again.
         let attributes: Map = values
             .into_iter()
+            .filter(|(name, value)| !matches!(value, Value::String(text) if element.value_of(name) == Value::String(text.clone())))
             .map(|(name, value)| {
                 let stored = adp_disl::behavior::write::stored_form(&specification, &type_name, &name, &value);
                 (name, stored)
@@ -866,7 +1462,7 @@ impl DiagramModule for RuntimeModule {
             .collect();
         Some(Ok(ModulePlacement {
             attributes,
-            old_bounds: bounds(placement.x.canvas(element), placement.y.canvas(element)),
+            old_bounds: bounds(placement.x.canvas(element), placement.y.canvas(element), x2.0),
             new_bounds,
         }))
     }
@@ -879,14 +1475,23 @@ impl DiagramModule for RuntimeModule {
     /// an operation run there, or a tool dropped there, reads as `position`.
     fn position_in(&self, diagram: &adp_disl::DislDiagram, x: f64, y: f64) -> Option<Map> {
         let (along_x, along_y) = self.system.as_ref()?;
-        let value = |axis: &ScaledAxis, canvas: f64| canvas / axis.units_in(diagram) + axis.origin;
+        // An instant on a time axis of instants, as a date; the nearest whole value on a whole axis that has no time
+        // unit of its own (a timeline's rows).
+        let value = |axis: &ScaledAxis, canvas: f64| {
+            if axis.instants {
+                return Value::String(instant_text(canvas + axis.origin, ""));
+            }
+            let value = canvas / axis.units_in(diagram) + axis.origin;
+            if axis.whole && axis.time.is_none() && along_x.instants {
+                Value::Int(value.round() as i64)
+            } else {
+                Value::Double(value)
+            }
+        };
         Some(
-            [
-                ("x", Value::Double(value(along_x, x))),
-                ("y", Value::Double(value(along_y, y))),
-            ]
-            .into_iter()
-            .collect(),
+            [("x", value(along_x, x)), ("y", value(along_y, y))]
+                .into_iter()
+                .collect(),
         )
     }
 
@@ -912,7 +1517,8 @@ impl DiagramModule for RuntimeModule {
         let specification = document.tool().definition.specification();
         let diagram = &document.model().diagram;
         let placed_by_notation = |element: &DislElement| {
-            let placement = &specification.root()["notation"]["nodes"][element.type_name()]["placement"];
+            let notation = adp_scene::notation::compile::node_notation(specification, &element.type_name());
+            let placement = &notation["placement"];
             placement["x"].get("cel").is_some() || placement["movable"] == false
         };
         let nodes: Vec<DislElement> = diagram.nodes().into_iter().filter(|n| !placed_by_notation(n)).collect();
@@ -991,6 +1597,11 @@ impl DiagramModule for RuntimeModule {
         if plugin == "rows" {
             return self.rows(specification, diagram);
         }
+        if let Some(capability) = plugin.strip_prefix("capability:")
+            && let Some(ordered) = self.ordered(specification, capability, diagram)
+        {
+            return Some(ordered);
+        }
         let (_, reason) = self.missing.iter().find(|(name, _)| name == plugin)?;
         Some(Err(reason.clone()))
     }
@@ -998,6 +1609,55 @@ impl DiagramModule for RuntimeModule {
     /// The host's plugin `plugin_id`, else its reader capability of that name (ATD §11.7).
     fn persistence(&self, plugin_id: &str) -> Option<Rc<dyn PersistencePlugin>> {
         (self.plugins)(plugin_id).or_else(|| self.capabilities.reader(plugin_id))
+    }
+
+    fn draws_initial_views(&self) -> bool {
+        true
+    }
+
+    /// A place kept in the body (DISL section 11.6): a move pins where it is dropped, and a node created at a point
+    /// is pinned there when a drop pins (DISL section 10.4).
+    fn kept_place(
+        &self,
+        document: &DiagramDocument,
+        id: &str,
+        x: f64,
+        y: f64,
+        created: bool,
+    ) -> Option<Option<adp_fbl::planning::ModelChange>> {
+        let pinned = self.pinned.as_ref()?;
+        Some((!created || self.drop_pins).then(|| pinned.pin(document, id, x, y)))
+    }
+
+    fn kept_unpin(
+        &self,
+        document: &DiagramDocument,
+        elements: Option<&[String]>,
+    ) -> Option<Vec<adp_fbl::planning::ModelChange>> {
+        Some(self.pinned.as_ref()?.unpin(document, elements))
+    }
+
+    /// A group's state kept in the body (DISL 0.11, section 11.6): its entry, while the state differs from the default.
+    fn kept_fold(
+        &self,
+        document: &DiagramDocument,
+        element: &DislElement,
+        key: &str,
+        folded: bool,
+    ) -> Option<Vec<adp_fbl::planning::ModelChange>> {
+        let groups = self.groups.as_ref()?;
+        let default = element.group_defaults().get(key) == Some(&Value::Bool(true));
+        Some(groups.fold(document, &element.id(), key, folded, default))
+    }
+
+    /// A kept filter's value in the body (DISL 0.4, section 11.6).
+    fn kept_filter(
+        &self,
+        document: &DiagramDocument,
+        filter: &str,
+        value: &Value,
+    ) -> Option<adp_fbl::planning::ModelChange> {
+        self.filters.as_ref()?.set(document, filter, value.clone())
     }
 
     /// Keeps this viewer's view of `element`, as a `view` action sets it.
@@ -1051,7 +1711,9 @@ impl DiagramModule for RuntimeModule {
             .cloned();
         let authored = document.authored_positions();
         let placed = self.tidy.is_some();
-        if self.initial_view.is_empty() && set.is_none() && !placed {
+        let bound = self.pinned.as_ref().map(|pinned| pinned.positions(document));
+        let folds = self.groups.as_ref().map(|groups| groups.states(document));
+        if self.initial_view.is_empty() && set.is_none() && !placed && bound.is_none() && folds.is_none() {
             return None;
         }
         let specification = document.tool().definition.specification();
@@ -1063,6 +1725,18 @@ impl DiagramModule for RuntimeModule {
         }
         for (key, value) in set.iter().flat_map(Map::iter) {
             view.insert(key.clone(), value.clone());
+        }
+        if let Some(bound) = &bound
+            && !element.is_relation()
+        {
+            view.insert("pinned".to_owned(), Value::Bool(bound.contains_key(&element.id())));
+        }
+        // The groups' states the body keeps, which `self.view.groups` reads over their defaults (DISL 0.11).
+        if let Some(folds) = &folds
+            && !element.is_relation()
+        {
+            let stored = folds.get(&element.id()).cloned().unwrap_or_default();
+            view.insert("groups".to_owned(), Value::map(stored));
         }
         if placed && !element.is_relation() {
             let (width, height) = Self::stated_size(element);
@@ -1091,6 +1765,12 @@ impl DiagramModule for RuntimeModule {
     fn positions(&self, document: &DiagramDocument) -> Option<HashMap<String, (f64, f64)>> {
         if let Some(tidy) = &self.tidy {
             return Some(Self::tidy_positions(tidy, document));
+        }
+        if let Some(tiers) = &self.force {
+            return Some(self.force_positions(tiers, document));
+        }
+        if let Some(layered) = &self.layered {
+            return Some(self.layered_positions(layered, document));
         }
         let layout = self.layout.as_ref()?;
         let capability = self.capabilities.layout(&layout.capability)?;
@@ -1122,10 +1802,12 @@ impl DiagramModule for RuntimeModule {
         let shown_ids: std::collections::HashSet<String> = shown.iter().map(DislElement::id).collect();
         // A node its notation places by an expression (DISL section 6.4, a loop's badge at its variables' centroid) is
         // not the layout's to place.
+        // A node placed from the layout's own numbers (`layout.value`, ATD §8.8) is the layout's to place too.
         let computed = |element: &DislElement| {
-            specification.root()["notation"]["nodes"][element.type_name()]["placement"]["x"]
+            adp_scene::notation::compile::node_notation(specification, &element.type_name())["placement"]["x"]
                 .get("cel")
-                .is_some()
+                .and_then(Json::as_str)
+                .is_some_and(|cel| cel.contains("view.bounds"))
         };
         let mut placed: Vec<DislElement> = diagram
             .nodes()
@@ -1155,6 +1837,8 @@ impl DiagramModule for RuntimeModule {
             let boundary = boundaries.contains(&element.id());
             let (width, height) = if boundary {
                 (0.0, 0.0)
+            } else if capability.exact_sizes() {
+                Self::exact_size(specification, &element)
             } else if capability.draws_its_sizes() {
                 Self::stated_size(&element)
             } else {
@@ -1207,7 +1891,16 @@ impl DiagramModule for RuntimeModule {
                 "id": placed_id(element.id()), "width": width, "height": height,
                 "parent": holder.map(|p| placed_id(p.id())), "order": order, "attributes": attributes,
             });
-            if !boundary && let Some((x, y)) = authored.get(&element.id()) {
+            // A node is pinned where the registration places it, else where its own attributes do (DISL section 6.4,
+            // `placement.x` and `placement.y` bound to attributes): a supply chain card the body places.
+            let stored = element.attributes();
+            let placed_by_attributes = document.placement_attributes(&element).and_then(|(x, y)| {
+                Some((
+                    stored.get(x.as_str())?.as_number()?,
+                    stored.get(y.as_str())?.as_number()?,
+                ))
+            });
+            if !boundary && let Some((x, y)) = placed_by_attributes.or_else(|| authored.get(&element.id()).copied()) {
                 node["pinned"] = json!({ "x": x, "y": y });
             }
             nodes.push(node);
@@ -1224,17 +1917,54 @@ impl DiagramModule for RuntimeModule {
             .map(|relation| {
                 // An end as the model holds it, not as it was read: under a prefix the two differ.
                 let end = |element: Option<DislElement>, read: Option<String>| element.map(|e| e.id()).or(read);
+                // What the layout's arguments read of the edge, each evaluated for it (a Sankey flow's `weight`).
+                let mut attributes = serde_json::Map::new();
+                for (key, value) in layout
+                    .arguments
+                    .iter()
+                    .filter(|(key, value)| !queries.contains(&key.as_str()) && value.get("cel").is_some())
+                    .filter(|(key, _)| !PLACED_BY_HOST.contains(&key.as_str()))
+                {
+                    if let Some(evaluated) = Self::evaluate(specification, &relation, value)
+                        && !evaluated.is_null()
+                    {
+                        attributes.insert(key.clone(), json!(evaluated.to_string()));
+                    }
+                }
                 json!({
                     "id": relation.id(),
                     "source": end(relation.source(), relation.source_id()),
                     "target": end(relation.target(), relation.target_id()),
+                    "attributes": attributes,
                 })
             })
             .collect();
         // The corners as the algorithm computes them, not rounded, so that the centres are where its module put them.
-        let placed = capability
-            .place(&json!({ "nodes": nodes, "edges": edges }), &Json::Object(args))
-            .ok()?;
+        let input = json!({ "nodes": nodes, "edges": edges });
+        let args = Json::Object(args);
+        let placed = capability.place(&input, &args).ok()?;
+        // A node the layout resizes (a container fitted to its contents) is drawn at that size, its centre in the middle
+        // of it.
+        let resized: HashMap<String, (f64, f64)> = capability
+            .sizes(&input, &args)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, width, height)| (id, (width, height)))
+            .collect();
+        for (id, size) in &resized {
+            sizes.insert(id.clone(), *size);
+        }
+        // The numbers the layout gives its nodes and edges, which the notation reads as `layout.value(e, name)`.
+        let values: HashMap<String, HashMap<String, f64>> = capability
+            .values(&input, &args)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, named)| (id, named.into_iter().collect()))
+            .collect();
+        diagram.set_layout_values(values);
+        self.resized
+            .borrow_mut()
+            .insert(document.body_path().to_path_buf(), resized);
         // A capability that does not consult pins leaves a stored position to the host: the node is drawn there.
         let stored = if capability.consults_pins() {
             HashMap::new()

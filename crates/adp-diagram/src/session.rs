@@ -26,7 +26,6 @@ use adp_cel::{Map, Value};
 use adp_context::{ActionGroup, Prompt, PropertyRow};
 use adp_disl::behavior::{deletion, hooks, operations, write};
 use adp_disl::derivation::{constraints, form_commit, gestures};
-use adp_disl::model::builder;
 use adp_disl::{
     DerivedMenuEntry, DislChange, DislConstraintOptions, DislElement, DislEnv, DislInvocation, DislMenuTarget,
     DislReaderFinding, DislTransaction, HostAction, IdSource,
@@ -82,6 +81,12 @@ pub enum ActionOutcome {
     Done,
     Refused(String),
     Prompt(Prompt),
+    /// Open the document at `path` in the host's tool for its type, or bring it to the front, with the element
+    /// `element_id` selected (FBL section 17.5): a link followed, or a backlink.
+    Open {
+        path: PathBuf,
+        element_id: Option<String>,
+    },
 }
 
 /// What a selected element shows: the path the selection names it by, and its text.
@@ -173,7 +178,7 @@ impl DiagramSession {
         self.changes.delivered()
     }
 
-    fn document<'a>(&self, documents: &'a DiagramDocuments) -> Result<&'a DiagramDocument, String> {
+    pub(crate) fn document<'a>(&self, documents: &'a DiagramDocuments) -> Result<&'a DiagramDocument, String> {
         documents.get(&self.body_path).ok_or_else(|| NOT_OPEN.to_owned())
     }
 
@@ -369,6 +374,10 @@ impl DiagramSession {
         };
         let options = written_ids(document, options);
         let mut problems = missing;
+        // The links that do not resolve (FBL section 17.6), once the workspace's links index is built.
+        if let Some(index) = document.link_index() {
+            problems.extend(crate::links::problems(document, index));
+        }
         if let Some(found) = document
             .tool()
             .module
@@ -469,6 +478,28 @@ impl DiagramSession {
             if (old_x, old_y) == (*x, *y) && positions.contains_key(id) {
                 continue;
             }
+            // A description's `on: move` hooks run on the node moved, in the same edit (DISL section 9.2), also where
+            // the layout computes its place and the move writes nothing else.
+            if document.tool().module.as_ref().is_some_and(|m| m.runs_change_rules())
+                && adp_disl::behavior::hooks::has_move_hooks(specification, &element)
+            {
+                let working = document.working();
+                if let Some(moved) = working.element_by_id(id) {
+                    let hooked = adp_disl::behavior::hooks::after_move(
+                        specification,
+                        &moved,
+                        (old_x, old_y),
+                        (*x, *y),
+                        &StandInIds::default(),
+                        Some(&self.env),
+                        "user",
+                    );
+                    if let Some(refusal) = hooked.refusal {
+                        return Err(refusal);
+                    }
+                    changes.extend(hooked.changes.into_iter().map(DiagramChange::Disl));
+                }
+            }
             if let Some(placed) = document
                 .tool()
                 .module
@@ -498,7 +529,7 @@ impl DiagramSession {
                 };
                 // A description's change rules run on what a move sets, as on a property.
                 if document.tool().module.as_ref().is_some_and(|m| m.runs_change_rules()) {
-                    let working = builder::from(document.fbl(), specification).diagram;
+                    let working = document.working();
                     let hooked = adp_disl::behavior::hooks::after_sets(
                         specification,
                         &working,
@@ -699,6 +730,17 @@ impl DiagramSession {
         if let Some(reason) = gestures::notation_refusal(specification, &element, "reparent", Some(&self.env)) {
             return Err(reason);
         }
+        // On a read-only diagram, a declared containment constraint says why the new parent is refused, before the
+        // binding's read-only sentence (DISL section 8.4): the Ansible structure module's own rule. Where the body is
+        // written, the built-in refusals the write meets come first.
+        if document.refusal().is_some()
+            && let Some(refusal) =
+                gestures::containment(specification, &element, parent.as_ref(), None, Some(&self.env))
+                    .into_iter()
+                    .next()
+        {
+            return Err(refusal.message);
+        }
         let refusals = gestures::placement(
             specification,
             &element,
@@ -847,16 +889,27 @@ impl DiagramSession {
                     .any(|ancestor| element_ids.contains(&ancestor.id()))
             })
             .collect();
+        // A delete that breaks links says how many first (FBL section 17.5).
+        let breaks = crate::link_actions::breaks_sentence(crate::link_actions::broken_by_deleting(
+            document,
+            &removed.iter().map(|e| (*e).clone()).collect::<Vec<_>>(),
+        ));
         if !confirmed
-            && removed
-                .iter()
-                .any(|element| deletion::confirmation(specification, element, None, Some(&self.env)).is_some())
+            && (breaks.is_some()
+                || removed
+                    .iter()
+                    .any(|element| deletion::confirmation(specification, element, None, Some(&self.env)).is_some()))
         {
             let count = removed.len();
+            let mut message =
+                format!("Delete the {count} selected elements and everything under them? You can undo this.");
+            if let Some(breaks) = breaks {
+                message = format!("{message} {breaks}");
+            }
             return ActionOutcome::Prompt(Prompt::Confirm {
                 title: format!("Delete {count} elements?"),
                 icon: "mdi-delete-outline".into(),
-                message: format!("Delete the {count} selected elements and everything under them? You can undo this."),
+                message,
                 confirm_label: "Delete".into(),
                 danger: true,
             });
@@ -963,13 +1016,13 @@ impl DiagramSession {
         {
             return match outcome {
                 ActionOutcome::Refused(refusal) => Err(refusal),
-                ActionOutcome::Done | ActionOutcome::Prompt(_) => Ok(()),
+                ActionOutcome::Done | ActionOutcome::Prompt(_) | ActionOutcome::Open { .. } => Ok(()),
             };
         }
         let document = self.document(workspace.documents())?;
         let specification = document.tool().definition.specification();
         let name = tool_name(document, tool_id).unwrap_or_else(|| tool_id.to_owned());
-        let working = builder::from(document.fbl(), specification).diagram;
+        let working = document.working();
         // A parent placement reads `view.bounds` (DISL section 9.1, 11.6), the module's to give.
         if let Some(module) = &document.tool().module {
             for node in working.nodes() {
@@ -1040,7 +1093,7 @@ impl DiagramSession {
         let specification = definition.specification();
         // The form commit runs on a copy of the reading: it assigns as it goes, and the reading is shared by every
         // document that holds the same bytes.
-        let working = builder::from(document.fbl(), specification).diagram;
+        let working = document.working();
         let mut changes = Vec::new();
         for id in element_ids {
             if let Some(written) = document
@@ -1137,7 +1190,7 @@ impl DiagramSession {
         let definition = &document.tool().definition;
         let specification = definition.specification();
         let row = definition.row_key(property_id);
-        let working = builder::from(document.fbl(), specification).diagram;
+        let working = document.working();
         if definition
             .diagram_rows(&working, &self.env)
             .iter()
@@ -1184,10 +1237,12 @@ impl DiagramSession {
         };
         // What `self.view` reads is the viewer's: a fold's Collapse or Expand follows it.
         document.bind_views();
-        match Self::menu_target(document, target) {
+        let mut groups = match Self::menu_target(document, target) {
             Some(menu) => document.tool().definition.menus(&menu, &self.env),
             None => Vec::new(),
-        }
+        };
+        groups.extend(crate::link_actions::menu(document, target));
+        groups
     }
 
     /// The action a double-click on the element `element_id` runs, as [`DiagramSession::execute`] takes it: the
@@ -1232,7 +1287,12 @@ impl DiagramSession {
             .map(|e| e.id.clone())
     }
 
-    fn entry(&self, document: &DiagramDocument, target: &ActionTarget, action_id: &str) -> Option<DerivedMenuEntry> {
+    pub(crate) fn entry(
+        &self,
+        document: &DiagramDocument,
+        target: &ActionTarget,
+        action_id: &str,
+    ) -> Option<DerivedMenuEntry> {
         document.bind_views();
         let menu = Self::menu_target(document, target)?;
         let definition = &document.tool().definition;
@@ -1270,6 +1330,9 @@ impl DiagramSession {
         if let Some(view) = &self.view {
             return view.execute_with_ids(workspace, target, action_id, ids);
         }
+        if let Some(outcome) = self.link_action(workspace, target, action_id) {
+            return outcome;
+        }
         if let Some(module) = self.module(workspace.documents())
             && let Some(outcome) = module.execute(self, workspace, target, action_id, ids)
         {
@@ -1300,15 +1363,33 @@ impl DiagramSession {
                 {
                     return ActionOutcome::Refused(refusal.message);
                 }
-                match deletion::confirmation(specification, &element, None, Some(&self.env)) {
-                    Some(confirmation) => ActionOutcome::Prompt(Prompt::Confirm {
+                let breaks = crate::link_actions::breaks_sentence(crate::link_actions::broken_by_deleting(
+                    document,
+                    std::slice::from_ref(&element),
+                ));
+                match (
+                    deletion::confirmation(specification, &element, None, Some(&self.env)),
+                    breaks,
+                ) {
+                    (Some(confirmation), breaks) => ActionOutcome::Prompt(Prompt::Confirm {
                         title: confirmation.title,
                         icon: "mdi-delete-outline".into(),
-                        message: confirmation.message,
+                        message: match breaks {
+                            Some(breaks) => format!("{} {breaks}", confirmation.message),
+                            None => confirmation.message,
+                        },
                         confirm_label: confirmation.confirm_label,
                         danger: confirmation.danger,
                     }),
-                    None => self.remove(workspace, id),
+                    // A delete that breaks links says how many first (FBL section 17.5).
+                    (None, Some(breaks)) => ActionOutcome::Prompt(Prompt::Confirm {
+                        title: "Delete?".into(),
+                        icon: "mdi-delete-outline".into(),
+                        message: breaks,
+                        confirm_label: "Delete".into(),
+                        danger: true,
+                    }),
+                    (None, None) => self.remove(workspace, id),
                 }
             }
             ("editLabel", ActionTarget::Element(id)) => {
@@ -1353,7 +1434,7 @@ impl DiagramSession {
             }
             (_, _) if entry.operation.is_some() => {
                 let operation = entry.operation.clone().unwrap_or_default();
-                let working = builder::from(document.fbl(), specification).diagram;
+                let working = document.working();
                 let element = match target {
                     ActionTarget::Element(id) => working.element_by_id(id),
                     _ => None,
@@ -1382,7 +1463,7 @@ impl DiagramSession {
                 }
                 let asked: Vec<_> = parameters.iter().filter(|p| !given.contains_key(&p.name)).collect();
                 if !given.is_empty() && (asked.is_empty() || answers) {
-                    return match self.run_operation(workspace, target, &entry, &operation, Some(given), ids) {
+                    return match self.run_operation(workspace, target, &entry, &operation, Some(given), ids, None) {
                         Ok(()) => ActionOutcome::Done,
                         Err(refusal) => ActionOutcome::Refused(refusal),
                     };
@@ -1423,7 +1504,7 @@ impl DiagramSession {
                         ));
                     }
                 }
-                match self.run_operation(workspace, target, &entry, &operation, None, ids) {
+                match self.run_operation(workspace, target, &entry, &operation, None, ids, None) {
                     Ok(()) => ActionOutcome::Done,
                     Err(refusal) => ActionOutcome::Refused(refusal),
                 }
@@ -1462,8 +1543,97 @@ impl DiagramSession {
                     Err(refusal) => ActionOutcome::Refused(refusal),
                 }
             }
+            // Pinning keeps the node where it is drawn; unpinning, and unpinning all, forget the stored positions
+            // (DISL sections 7.3 and 11.6), where the body keeps them.
+            ("pin", ActionTarget::Element(id)) => {
+                let Some(&(x, y)) = document.positions().get(id.as_str()) else {
+                    return ActionOutcome::Refused(GONE.to_owned());
+                };
+                let changes = [DiagramChange::Place { id: id.clone(), x, y }];
+                match document
+                    .plan(&entry.label, &changes)
+                    .and_then(|edit| workspace.execute(edit))
+                {
+                    Ok(()) => ActionOutcome::Done,
+                    Err(refusal) => ActionOutcome::Refused(refusal),
+                }
+            }
+            (kind @ ("unpin" | "unpinAll"), target) => {
+                let elements = match target {
+                    ActionTarget::Element(id) if kind == "unpin" => Some(vec![id.clone()]),
+                    _ => None,
+                };
+                let Some(changes) = document
+                    .tool()
+                    .module
+                    .as_ref()
+                    .and_then(|module| module.kept_unpin(document, elements.as_deref()))
+                else {
+                    return ActionOutcome::Refused(format!("'{}' cannot be run here yet.", entry.label));
+                };
+                let changes: Vec<DiagramChange> = changes.into_iter().map(DiagramChange::Body).collect();
+                match document
+                    .plan(&entry.label, &changes)
+                    .and_then(|edit| workspace.execute(edit))
+                {
+                    Ok(()) => ActionOutcome::Done,
+                    Err(refusal) => ActionOutcome::Refused(refusal),
+                }
+            }
             _ => ActionOutcome::Refused(format!("'{}' cannot be run here yet.", entry.label)),
         }
+    }
+
+    /// Folds (or unfolds) the group `key` of the node `element_id`, as activating its heading does (DISL 0.11, section
+    /// 6.9): where the tool type keeps group states in the body, the body's entry for it is written, and kept only while
+    /// the state differs from the group's default; else the state is the viewer's. A key that names no group of the
+    /// node is refused as a heading that is not there.
+    pub fn fold_group(
+        &self,
+        workspace: &mut DiagramWorkspace,
+        element_id: &str,
+        key: &str,
+        folded: bool,
+    ) -> Result<(), String> {
+        let document = self.document(workspace.documents())?;
+        let nothing = || format!("nothing has the id '{element_id}#{key}'");
+        let element = document.element(element_id).ok_or_else(nothing)?;
+        if !element.group_defaults().contains_key(key) {
+            return Err(nothing());
+        }
+        let module = document.tool().module.clone().ok_or_else(nothing)?;
+        if let Some(changes) = module.kept_fold(document, &element, key, folded) {
+            if changes.is_empty() {
+                return Ok(());
+            }
+            let label = if folded { "Collapse group" } else { "Expand group" };
+            let changes: Vec<DiagramChange> = changes.into_iter().map(DiagramChange::Body).collect();
+            return document.plan(label, &changes).and_then(|edit| workspace.execute(edit));
+        }
+        let mut groups = element.view_groups();
+        groups.insert(key.to_owned(), Value::Bool(folded));
+        let mut values = Map::default();
+        values.insert("groups".to_owned(), Value::map(groups));
+        if !module.set_view(document, &element, &values) {
+            return Err(format!("The group '{key}' cannot be folded here."));
+        }
+        document.bind_views();
+        Ok(())
+    }
+
+    /// Sets the canvas filter `filter` to `value` (DISL section 6.13.1), where the tool type keeps that filter in the
+    /// body (`view.bind.filters`): the body's value of it is written, as any edit is.
+    pub fn set_filter(&self, workspace: &mut DiagramWorkspace, filter: &str, value: &Value) -> Result<(), String> {
+        let document = self.document(workspace.documents())?;
+        let change = document
+            .tool()
+            .module
+            .as_ref()
+            .and_then(|module| module.kept_filter(document, filter, value))
+            .ok_or_else(|| format!("The filter '{filter}' cannot be set here."))?;
+        document
+            .plan("Set filter", &[DiagramChange::Body(change)])
+            .and_then(|edit| workspace.execute(edit))
     }
 
     /// Answers the prompt as [`DiagramSession::answer`] does, where what a module's own view creates in answer takes
@@ -1506,6 +1676,9 @@ impl DiagramSession {
         if let Some(view) = &self.view {
             return view.answer(workspace, target, action_id, value);
         }
+        if let Some(outcome) = self.link_answer(workspace, target, action_id, value, given) {
+            return outcome;
+        }
         if let Some(module) = self.module(workspace.documents())
             && let Some(outcome) = module.answer(self, workspace, target, action_id, value)
         {
@@ -1535,7 +1708,7 @@ impl DiagramSession {
             (Some(entry), _) if entry.operation.is_some() => {
                 let operation = entry.operation.clone().unwrap_or_default();
                 let specification = document.tool().definition.specification();
-                let working = builder::from(document.fbl(), specification).diagram;
+                let working = document.working();
                 let element = match target {
                     ActionTarget::Element(id) => working.element_by_id(id),
                     _ => None,
@@ -1562,7 +1735,7 @@ impl DiagramSession {
                         (Ok(minted), None) => minted,
                         (Err(_), _) => &stand_ins,
                     };
-                    return match self.run_operation(workspace, target, &entry, &operation, None, ids) {
+                    return match self.run_operation(workspace, target, &entry, &operation, None, ids, None) {
                         Ok(()) => ActionOutcome::Done,
                         Err(refusal) => ActionOutcome::Refused(refusal),
                     };
@@ -1589,7 +1762,7 @@ impl DiagramSession {
                     (Ok(minted), None) => minted,
                     (Err(_), _) => &stand_ins,
                 };
-                match self.run_operation(workspace, target, &entry, &operation, Some(parameters), ids) {
+                match self.run_operation(workspace, target, &entry, &operation, Some(parameters), ids, None) {
                     Ok(()) => ActionOutcome::Done,
                     Err(refusal) => ActionOutcome::Refused(refusal),
                 }
@@ -1683,7 +1856,7 @@ impl DiagramSession {
             return Err(refusal);
         }
         let transaction = if relation.derived().is_some() {
-            let working = builder::from(document.fbl(), specification).diagram;
+            let working = document.working();
             let (Some(from), Some(to)) = (working.element_by_id(source), working.element_by_id(target)) else {
                 return Err(GONE.to_owned());
             };
@@ -1702,7 +1875,7 @@ impl DiagramSession {
             };
             // A description's `on: connect` hooks run on the relation drawn, in the same edit (DISL section 9.2).
             if document.tool().module.as_ref().is_some_and(|m| m.runs_change_rules()) {
-                let working = builder::from(document.fbl(), specification).diagram;
+                let working = document.working();
                 if let (Some(source), Some(target)) = (working.element_by_id(source), working.element_by_id(target)) {
                     let relation =
                         working.add_relation(relation_type, &id, Some(&source), Some(&target), Map::default())?;
@@ -1736,7 +1909,7 @@ impl DiagramSession {
         }
         let document = self.document(workspace.documents())?;
         let specification = document.tool().definition.specification();
-        let working = builder::from(document.fbl(), specification).diagram;
+        let working = document.working();
         let existing = working.element_by_id(source).ok_or_else(|| GONE.to_owned())?;
         let transaction = operations::connect_to_new(
             specification,
@@ -1853,7 +2026,8 @@ impl DiagramSession {
 
     /// Runs operation `operation` of `entry` on `target` with its answered `parameters`, the plugin layouts its
     /// `layout` actions name run by the tool type's module, and writes it as one command.
-    fn run_operation(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_operation(
         &self,
         workspace: &mut DiagramWorkspace,
         target: &ActionTarget,
@@ -1861,10 +2035,11 @@ impl DiagramSession {
         operation: &str,
         parameters: Option<Map>,
         ids: &dyn IdSource,
+        picked: Option<String>,
     ) -> Result<(), String> {
         let document = self.document(workspace.documents())?;
         let specification = document.tool().definition.specification();
-        let working = builder::from(document.fbl(), specification).diagram;
+        let working = document.working();
         // `self.view` reads this viewer's view state (DISL section 12.2), the module's to give.
         if let Some(module) = &document.tool().module {
             for node in working.nodes() {
@@ -1896,6 +2071,7 @@ impl DiagramSession {
                 _ => None,
             },
             parameters,
+            picked,
             ..DislInvocation::default()
         };
         let mut transaction = operations::run(
@@ -2101,11 +2277,23 @@ fn label_id(document: &DiagramDocument, element: &DislElement, entry: &DerivedMe
         return label.clone();
     }
     let notation = document.tool().definition.specification().root().get("notation");
-    ["nodes", "edges"]
+    let labels: Vec<&serde_json::Value> = ["nodes", "edges"]
         .iter()
         .filter_map(|kind| notation?.get(kind)?.get(element.type_name())?.get("labels")?.as_array())
         .flatten()
-        .find_map(|label| label.get("id")?.as_str().map(str::to_owned))
+        .collect();
+    // The first label a person can edit, else the first: a title the notation keeps read-only is not what a rename
+    // edits (a supply chain card's stage above its name).
+    let editable = |label: &&&serde_json::Value| {
+        label
+            .get("editable")
+            .is_some_and(|editable| editable != &serde_json::Value::Bool(false))
+    };
+    labels
+        .iter()
+        .find(editable)
+        .or(labels.first())
+        .and_then(|label| label.get("id")?.as_str().map(str::to_owned))
         .unwrap_or_else(|| "label".to_owned())
 }
 

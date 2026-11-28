@@ -215,6 +215,8 @@ impl Family {
             value = kept;
         }
         let multiline = value.contains('\n') || value.contains('\r');
+        // FBL 0.25: with `text.keepStyle: false` a replaced value is written as a new one is.
+        let old = old.filter(|_| self.binding.text.keep_style);
         match old.map(|o| self.tree_value(o).style) {
             Some(ValueStyle::Plain) if scalars::is_plain_writable(&value, time_typed) => return value,
             Some(ValueStyle::Single) if !multiline => return scalars::single_quoted(&value),
@@ -368,6 +370,60 @@ impl Family {
         Ok(())
     }
 
+    /// *(FBL 0.23)* Writes `key: value` into the root mapping of a body no rule reads the root of, as the document id
+    /// is (FBL section 17.2): its value replaced where the key is present, else a new line after the root's first key
+    /// when that holds a scalar, as a schema marker such as `timeline: 1` does, and before the first key otherwise.
+    pub(crate) fn yaml_write_root_key(&self, plan: &mut Plan<'_>, key: &str, value: &Value) -> Planning {
+        let Some(root) = self.tree_root() else {
+            return refuse("The file has no root to write to.");
+        };
+        let mapping = self.entries[root].tree().value;
+        if self.tree_value(mapping).kind != ValueKind::Mapping || self.tree_value(mapping).entries.is_empty() {
+            return refuse(format!(
+                "The {} file has no mapping to write '{key}' in.",
+                self.binding.name
+            ));
+        }
+        if self.tree_value(mapping).style == ValueStyle::FlowMapping {
+            return refuse(format!(
+                "'{key}' would go inside a flow mapping, whose only writable span is the whole collection."
+            ));
+        }
+        if let Some(member) = self.member(mapping, key) {
+            let span = self.value_of(member).span;
+            let written = self.scalar(
+                value,
+                Some(self.entries[member].tree().value),
+                None,
+                self.entries[member].indent,
+            );
+            if written != self.text.text_of(span) {
+                plan.add_span(Operation::ReplaceValue, span, written);
+            }
+            return Ok(());
+        }
+        let first = self.tree_value(mapping).entries[0];
+        let offset = if self.value_of(first).kind == ValueKind::Scalar {
+            self.line_end_after(first)
+        } else {
+            let e = &self.entries[first];
+            e.line_span.map(|l| l.start).unwrap_or(e.own.start)
+        };
+        let indent = self.entries[first].indent;
+        let line = format!(
+            "{}{key}: {}",
+            self.indentation(indent),
+            self.scalar(value, None, None, indent)
+        );
+        plan.add(
+            Operation::InsertKey,
+            offset,
+            offset,
+            self.yaml_new_line(offset, &[line]),
+        );
+        Ok(())
+    }
+
     /// A key the entry lacks goes at its place in the rule's key order: after the nearest present key before it,
     /// else before the nearest after it.
     fn insert_key(&self, plan: &mut Plan<'_>, mapping: ValueId, key: &str, change: &SlotChange<'_>) {
@@ -383,7 +439,16 @@ impl Family {
                 }
             }
         }
-        let offset = if let Some(before) = before {
+        // FBL 0.24: with `newKeys: after-first`, on the line right after the entry's first key, whatever the key.
+        let after_first = change.binding.child.is_none()
+            && self
+                .rule(change.rule)
+                .insert
+                .as_ref()
+                .is_some_and(|i| i.new_keys_after_first);
+        let offset = if after_first {
+            self.line_end_after(entries[0])
+        } else if let Some(before) = before {
             self.line_end_after(before)
         } else if change.binding.create.as_ref().is_some_and(|c| c.at_end) {
             // FBL 0.4, section 5.2: with no key of the rule before it, the mapping's first key.
@@ -1023,9 +1088,26 @@ impl Family {
             }
             if let Some((value, binding)) = self.yaml_wire_value(plan, request, &key) {
                 members.push(NewMember::Value { key, value, binding });
+            } else if let Some((_, constant)) = insert.constant.iter().find(|(k, _)| *k == key) {
+                // FBL 0.8: a constant's key that `keys` names takes that place.
+                members.push(NewMember::Value {
+                    key,
+                    value: constant_value(constant),
+                    binding: None,
+                });
             }
         }
         members.extend(levels);
+        // Every other constant follows the entry's other keys, in the order `constant` lists them.
+        for (key, constant) in &insert.constant {
+            if !members.iter().any(|m| m.key() == key) {
+                members.push(NewMember::Value {
+                    key: key.clone(),
+                    value: constant_value(constant),
+                    binding: None,
+                });
+            }
+        }
         Ok(members)
     }
 
@@ -1276,3 +1358,16 @@ pub(crate) fn container_of(at: Option<&str>) -> String {
 #[cfg(test)]
 #[path = "flow_tests.rs"]
 mod tests;
+
+/// A constant of an insert (FBL 0.8) as the value a new key is written with: a string, a number, a bool or null.
+fn constant_value(constant: &serde_json::Value) -> Value {
+    match constant {
+        serde_json::Value::String(text) => Value::from(text.as_str()),
+        serde_json::Value::Bool(flag) => Value::Bool(*flag),
+        serde_json::Value::Number(number) => match number.as_i64() {
+            Some(whole) => Value::Int(whole),
+            None => Value::Double(number.as_f64().unwrap_or_default()),
+        },
+        _ => Value::Null,
+    }
+}

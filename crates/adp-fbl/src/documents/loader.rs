@@ -494,6 +494,11 @@ fn read_binding(name: &str, json: &Json, pointer: &str, problems: &mut Vec<LoadP
             line: s(h, "line"),
             required: flag(h, "required"),
         }),
+        document_id: json.get("document").and_then(|d| d.get("id")).and_then(|slot| {
+            s(slot, "key")
+                .map(DocumentIdSlot::Key)
+                .or_else(|| s(slot, "attribute").map(DocumentIdSlot::Attribute))
+        }),
         comment: s(json, "comment"),
         report_unmatched: s(json, "unmatched").as_deref() == Some("report"),
         blocks: array(json, "blocks")
@@ -615,6 +620,7 @@ fn read_body(json: &Json, pointer: &str, problems: &mut Vec<LoadProblem>) -> Bod
         prefixes: json.get("prefixes").map(read_prefixes),
         ordinals: json.get("ordinals").map(read_ordinals).unwrap_or_default(),
         order: s(json, "order"),
+        listing: json.get("listing").and_then(Json::as_bool).unwrap_or(false),
     }
 }
 
@@ -699,6 +705,7 @@ fn read_text(json: &Json) -> TextDefaults {
         indent,
         sequence_flush: s(t, "sequenceIndent").as_deref() == Some("flush"),
         quote: s(t, "quote").unwrap_or_else(|| "double".into()),
+        keep_style: t.get("keepStyle").and_then(Json::as_bool).unwrap_or(true),
     }
 }
 
@@ -740,6 +747,12 @@ fn read_insert(ins: &Json) -> InsertSettings {
         container: s(ins, "container"),
         create,
         keys: strings(ins, "keys"),
+        new_keys_after_first: s(ins, "newKeys").as_deref() == Some("after-first"),
+        constant: ins
+            .get("constant")
+            .and_then(Json::as_object)
+            .map(|c| c.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default(),
         emit: s(ins, "emit"),
         skeleton: s(ins, "skeleton"),
         when: s(ins, "when"),

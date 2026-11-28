@@ -604,15 +604,13 @@ diagram etalii/sankey version "0.2.0" {
 
   /// Adds a node named "New node" (numbered from 2 when a node's label already says so) in the column nearest the
   /// point, with no colour. When that is not the first column, the column is written, because a node with no flows
-  /// would otherwise fall to the first. Where among the entries it is written, directly before the first node of that
-  /// column whose middle is below the point, is not something DISL states (sankey.md, gap 9).
+  /// would otherwise fall to the first. Its entry is written directly before the first node of that column whose
+  /// middle is below the point, or after the last entry when there is none, with its name and column in one go.
   operation addNodeHere "Add node here" for diagram {
     icon: "mdi-plus"
     let column = int(math.greatest(0.0, math.round((double(position.x) - 12.0) / 320.0)))
-    create Node { name: uniqueName('New node') } at position as added
-    if column > 0 {
-      set added.column = column + 1
-    }
+    let below = drawnNodes().filter(n, sankeyColumn(n) == column && layout.value(n, 'top') + barHeight(n) / 2.0 > double(position.y))
+    create Node { name: uniqueName('New node'), column: (column > 0 ? column + 1 : null) } before (below.size() > 0 ? below[0] : null) at position
   }
 
   /// A new flow carries on whatever its source has not yet passed on, or 1 when nothing is left over. It is written
@@ -620,6 +618,19 @@ diagram etalii/sankey version "0.2.0" {
   hook valueNewFlow on connect for Flow {
     when !has(self.quantity)
     set quantity = remainder(self.source)
+  }
+
+  /// Dragging a node up or down its column moves its entry directly before the first other node of its column whose
+  /// middle is below the dropped node's middle, or after the last one; where it already is, nothing is written.
+  hook reorderInColumn on move for Node {
+    let middle = double(event.newValue.y) + barHeight(self) / 2.0
+    let others = drawnNodes().filter(n, n.id != self.id && sankeyColumn(n) == sankeyColumn(self))
+    let below = others.filter(n, layout.value(n, 'top') + barHeight(n) / 2.0 > middle)
+    if below.size() > 0 {
+      reorder self before below[0]
+    } else if others.size() > 0 {
+      reorder self after others[others.size() - 1]
+    }
   }
 
   behavior {
@@ -704,6 +715,8 @@ diagram etalii/sankey version "0.2.0" {
 
   x-sankey: {
     doc: "Today's wire ids, which the standalone client (client/sankeyIds.ts) and backend share, mapped from this specification's names, as x-ghg does for the hype cycle graph. A tool is keyed by its id. An action is keyed by its entry's operation, else its kind. A property is keyed by its form item's row id: its id, else its attribute. The node's computed Value row and the flow's value row share one wire id."
+    /// The module gives a node's place as its centre and reads a move's place as its top left (ATD §2.3).
+    moves: { from: centre }
     tools: { node: { id: "sankey.toolbox.node", drop: "sankey.add" } }
     actions: {
       addNodeHere: "sankey.add"

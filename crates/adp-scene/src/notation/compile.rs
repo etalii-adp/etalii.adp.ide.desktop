@@ -161,6 +161,29 @@ fn inherited(notation: &Map<String, Json>, specification: &DislSpecification, re
     result
 }
 
+/// The notation of node type `type_name` as it is drawn (DISL section 4.7): its own merged per key over its
+/// supertypes', or its nearest supertype's when it has none; null when no type of its chain has any.
+pub fn node_notation(specification: &DislSpecification, type_name: &str) -> Json {
+    let nodes = &specification.root()["notation"]["nodes"];
+    let chain = specification
+        .metamodel()
+        .types
+        .get(type_name)
+        .map(|t| t.linearisation.clone())
+        .unwrap_or_else(|| vec![type_name.to_owned()]);
+    chain
+        .iter()
+        .rev()
+        .filter_map(|n| nodes.get(n))
+        .fold(None::<Json>, |merged, own| {
+            Some(match merged {
+                None => own.clone(),
+                Some(merged) => merged_per_key(&merged, own),
+            })
+        })
+        .unwrap_or(Json::Null)
+}
+
 /// A DISL notation as a diagram definition. See this module's opening comment.
 pub fn compile_notation(specification: &DislSpecification) -> Result<DiagramDefinition, CompileError> {
     let root = specification.root();
@@ -444,7 +467,19 @@ impl Compiler<'_> {
                     ));
                 };
                 let align = p.get("align").and_then(Json::as_str);
-                if let Some(edge) = edge {
+                // A line that runs away from the edge it is anchored at: it starts (or ends) its offset beyond it.
+                let beyond = match (edge, align) {
+                    (Some(TextAnchor::End), Some("start")) => Some((true, TextAnchor::Start)),
+                    (Some(TextAnchor::Start), Some("end")) => Some((false, TextAnchor::End)),
+                    _ => None,
+                };
+                if let Some((right, aligned)) = beyond {
+                    let (ox, oy) = pair_of(p.get("offset"));
+                    declaration.anchor_to = anchor_to;
+                    declaration.align = Some(aligned);
+                    declaration.beyond_edge = Some((right, ox.unwrap_or(0.0)));
+                    declaration.offset = Some(Point::new(0.0, oy.unwrap_or(0.0)));
+                } else if let Some(edge) = edge {
                     let wanted = if edge == TextAnchor::Start { "start" } else { "end" };
                     if align != Some(wanted) {
                         let side = if edge == TextAnchor::Start { "left" } else { "right" };
@@ -459,7 +494,7 @@ impl Compiler<'_> {
                 }
                 declaration.anchor_to = anchor_to;
                 let (ox, oy) = pair_of(p.get("offset"));
-                match edge {
+                match edge.filter(|_| beyond.is_none()) {
                     Some(edge) => {
                         declaration.align = Some(edge);
                         let inset = ox.unwrap_or(0.0);
@@ -574,6 +609,11 @@ impl Compiler<'_> {
             let found = pattern.captures(&expression)?;
             (found[2] == found[3] && &found[4] == index).then(|| found[1].to_owned())
         };
+        // A place the layout gives, through its own numbers (`layout.value`, ATD §8.8), is the host's to draw.
+        let from_layout = |value: Option<&Json>| cel(value).is_some_and(|c| c.contains("layout.value"));
+        if from_layout(x) || from_layout(y) {
+            return Ok(None);
+        }
         match (members(x, "0"), members(y, "1")) {
             (Some(across), Some(down)) if across == down => Ok(Some(across)),
             _ => fail(format!(
@@ -941,7 +981,13 @@ impl Compiler<'_> {
         for badge in node.get("badges").and_then(Json::as_array).into_iter().flatten() {
             let id = str_of(badge, "id").unwrap_or("");
             let location = format!("node \"{name}\" badge \"{id}\"");
-            let position = str_of(badge, "position");
+            // A packed badge fills the node's badge layout from where it starts (DISL section 6.9, `badgeLayout`).
+            let packed = badge.get("pack").and_then(Json::as_bool) == Some(true);
+            let position = str_of(badge, "position").or_else(|| {
+                packed
+                    .then(|| node.get("badgeLayout").and_then(|l| str_of(l, "start")))
+                    .flatten()
+            });
             let right = position == Some("top-right");
             if !right && position != Some("top-left") {
                 return fail(format!(
@@ -1077,7 +1123,7 @@ impl Compiler<'_> {
             end_marker: library_marker_of(target_marker).map_err(CompileError)?,
             style,
             corner_radius: num_of(&line, "cornerRadius"),
-            label: self.edge_label(name, edge)?,
+            labels: self.edge_labels(name, edge)?,
             stub: self.stub(name, edge)?,
             selectable: edge.get("selectable") != Some(&Json::Bool(false)),
             movable_ends: ends
@@ -1095,6 +1141,13 @@ impl Compiler<'_> {
             empty_release: self.creates_on_empty_release(name, edge)?,
             source_anchoring: end_anchoring(ends[0]),
             target_anchoring: end_anchoring(ends[1]),
+            dots: edge
+                .get("midMarkers")
+                .and_then(Json::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(repeated_dot)
+                .collect(),
         })
     }
 
@@ -1188,11 +1241,15 @@ impl Compiler<'_> {
         routing: &Json,
     ) -> Compiled<Option<BowedArcDeclaration>> {
         let location = format!("edge \"{name}\"");
-        let mid_markers = edge
+        // Dots repeated at a spacing ride a line of any routing; they are drawn on their own (`repeated_dots`).
+        let mid_markers: Vec<Json> = edge
             .get("midMarkers")
             .and_then(Json::as_array)
             .cloned()
-            .unwrap_or_default();
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|marker| repeated_dot(marker).is_none())
+            .collect();
         let marks: Vec<Json> = edge
             .get("labels")
             .and_then(Json::as_array)
@@ -1338,7 +1395,7 @@ impl Compiler<'_> {
     }
 
     /// The edge's label along its route: at its start, middle or end, above, on or below the line.
-    fn edge_label(&self, name: &str, edge: &Json) -> Compiled<Option<RouteLabel>> {
+    fn edge_labels(&self, name: &str, edge: &Json) -> Compiled<Vec<RouteLabel>> {
         let labels: Vec<&Json> = edge
             .get("labels")
             .and_then(Json::as_array)
@@ -1349,16 +1406,12 @@ impl Compiler<'_> {
                     .collect()
             })
             .unwrap_or_default();
+        labels.into_iter().map(|label| self.edge_label(name, label)).collect()
+    }
+
+    /// One label along a line: at its start, middle or end, above, on or below it.
+    fn edge_label(&self, name: &str, label: &Json) -> Compiled<RouteLabel> {
         let location = format!("edge \"{name}\" label");
-        if labels.len() > 1 {
-            return fail(format!(
-                "{location}s: the library draws one label along a line; the specification declares {}.",
-                labels.len()
-            ));
-        }
-        let Some(label) = labels.first() else {
-            return Ok(None);
-        };
         let id = str_of(label, "id").unwrap_or("");
         let text = self.binding(
             label.get("text").unwrap_or(&Json::Null),
@@ -1391,12 +1444,13 @@ impl Compiler<'_> {
                 label.get("editable").and_then(Json::as_str),
                 Some("inline" | "multiline")
             );
-        Ok(Some(RouteLabel {
+        Ok(RouteLabel {
             text,
             placement,
             offset: (offset != 0.0).then_some(offset),
             editable,
-        }))
+            when: visibility(label.get("visible")),
+        })
     }
 
     /// How a relation without a target is drawn (DISL section 6.10 *Stubs*); `auto`, which leaves the side to the
@@ -1491,7 +1545,11 @@ impl Compiler<'_> {
             .and_then(Json::as_array)
             .into_iter()
             .flatten()
-            .flat_map(|g| g.get("tools").and_then(Json::as_array).into_iter().flatten())
+            // A tool outside any group stands among the groups itself, as ATD lowers one (ATD §8.6).
+            .flat_map(|g| match g.get("tools").and_then(Json::as_array) {
+                Some(tools) => tools.iter().collect::<Vec<_>>(),
+                None => vec![g],
+            })
             .collect();
         let tool = match edge.get("connect").and_then(|c| str_of(c, "tool")) {
             Some(named) => match tools
@@ -1543,4 +1601,20 @@ pub fn built_in_route(route: &Route) -> Option<BuiltInRoute> {
         Route::BuiltIn(route) => Some(*route),
         _ => None,
     }
+}
+
+/// A `midMarkers` entry that is a dot repeated at a spacing along the line, of any routing.
+fn repeated_dot(marker: &Json) -> Option<crate::definition::RepeatedDots> {
+    let declared = marker.get("marker")?;
+    let kind = declared.as_str().or_else(|| str_of(declared, "type"))?;
+    let spacing = marker.get("repeat").and_then(|r| num_of(r, "spacing"))?;
+    (kind == "dot" && spacing > 0.0).then(|| crate::definition::RepeatedDots {
+        spacing,
+        fill: declared
+            .get("params")
+            .and_then(|p| p.get("fill"))
+            .cloned()
+            .unwrap_or(Json::Null),
+        when: visibility(marker.get("visible")),
+    })
 }

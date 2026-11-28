@@ -373,7 +373,11 @@ impl Shell {
         }
         // A Knowledge designer document - a knowledge file or its registration - opens as its table.
         if crate::table::claims(path) {
-            match TableTab::open(path, root) {
+            match TableTab::open_with(
+                path,
+                root,
+                std::rc::Rc::new(crate::project_diagrams::ProjectDiagrams::new()),
+            ) {
                 Ok(tab) => {
                     self.notice = Some(format!("Opened {} as {}", tab.name(), adp_designer_knowledge::ORIGIN));
                     self.tabs.push(Tab::Table(Box::new(tab)));
@@ -868,7 +872,8 @@ impl Shell {
     /// Starts the explorer's entry that adds a relation to the knowledge file at `path` (the standalone host's
     /// `KnowledgeContextActionProvider`): its first question is the table to relate to.
     fn start_relate(&mut self, root: &Path, path: &Path) {
-        match adp_designer_knowledge::context_actions::execute(root, path) {
+        let diagrams = crate::project_diagrams::ProjectDiagrams::new();
+        match adp_designer_knowledge::context_actions::execute(root, path, Some(&diagrams)) {
             Ok(prompt) => {
                 self.pending = Some(Pending::Relate {
                     path: path.to_path_buf(),
@@ -899,12 +904,13 @@ impl Shell {
         else {
             return Ok(());
         };
+        let diagrams = crate::project_diagrams::ProjectDiagrams::new();
         let checked = if value == context_actions::TWO_WAY {
-            context_actions::validate(root, &action_id, &text)
+            context_actions::validate(root, &action_id, &text, Some(&diagrams))
         } else if value.is_empty() {
             Err("Choose one first.".to_owned())
         } else {
-            context_actions::validate(root, &action_id, &value)
+            context_actions::validate(root, &action_id, &value, Some(&diagrams))
         };
         if let Err(reason) = checked {
             let back = Pending::Relate {
@@ -917,7 +923,7 @@ impl Shell {
             };
             return Err((back, reason));
         }
-        match context_actions::commit(root, &path, &action_id, &value, &text) {
+        match context_actions::commit(root, &path, &action_id, &value, &text, Some(&diagrams)) {
             Commit::Asks {
                 prompt: next,
                 next_action_id,
@@ -1623,7 +1629,26 @@ impl Shell {
         for request in requests {
             self.handle(request);
         }
+        self.follow_links();
         self.tabs_and_editor(ui, theme, palette);
+    }
+
+    /// Opens what a link or a backlink followed in a diagram asked for (FBL section 17.5): its document in the tool for
+    /// its type, or its tab brought to the front, with the element it names selected.
+    fn follow_links(&mut self) {
+        let Some((root, path, element)) = self.tabs.iter_mut().find_map(|tab| {
+            let diagram = tab.diagram_mut()?;
+            let (path, element) = diagram.open_request.take()?;
+            Some((diagram.root.clone(), path, element))
+        }) else {
+            return;
+        };
+        self.open_document(&path, &root);
+        if let (Some(element), Some(diagram)) = (element, self.tabs.get_mut(self.active).and_then(Tab::diagram_mut))
+            && diagram.shows(&path)
+        {
+            diagram.select(vec![element], SelectMode::Replace);
+        }
     }
 
     fn tabs_and_editor(&mut self, ui: &mut egui::Ui, theme: &adp_theme::Theme, palette: &Palette) {
@@ -2256,6 +2281,45 @@ mod tests {
             ..Default::default()
         };
         ctx.run_ui(input, |ui| shell.show(ui)).textures_delta.clear();
+    }
+
+    /// A linked node's "Open linked element" opens the map it links to, in a tab of its own, with the node it names
+    /// selected (etalii.adp spec 089; FBL section 17.5), and opening either map writes neither.
+    #[test]
+    fn following_a_link_opens_its_target_with_the_element_selected() {
+        let folder = tempfile::tempdir().unwrap();
+        let ideas = "<map version=\"freeplane 1.11.5\">\n<node TEXT=\"Ideas\" ID=\"ID_1\">\n<attribute NAME=\"adp-id\" VALUE=\"m8c1u4wa\"/>\n<node TEXT=\"Target\" ID=\"ID_2\">\n<attribute NAME=\"adp-link\" VALUE=\"$o7h3r0ne@other.mm#ID_o2.text=Target\"/>\n</node>\n</node>\n</map>\n";
+        let other = "<map version=\"freeplane 1.11.5\">\n<node TEXT=\"Other\" ID=\"ID_o1\">\n<attribute NAME=\"adp-id\" VALUE=\"o7h3r0ne\"/>\n<node TEXT=\"Target\" ID=\"ID_o2\"/>\n</node>\n</map>\n";
+        std::fs::write(folder.path().join("ideas.mm"), ideas).unwrap();
+        std::fs::write(folder.path().join("other.mm"), other).unwrap();
+        let mut shell = Shell::default();
+        shell.open_path(folder.path());
+        shell.handle(Request::Open("ideas.mm".into()));
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        frame(&ctx, &mut shell);
+
+        let active = shell.active;
+        let root = shell.tabs[active].diagram().unwrap().root.clone();
+        let mut host = shell.diagrams.take().unwrap();
+        let tab = shell.tabs[active].diagram_mut().unwrap();
+        tab.run_action(
+            host.workspace(&root),
+            adp_diagram::ActionTarget::Element("ID_2".into()),
+            adp_diagram::link_actions::OPEN_LINKED,
+        );
+        assert!(tab.open_request.is_some(), "{:?}", tab.notice);
+        shell.diagrams = Some(host);
+        frame(&ctx, &mut shell);
+
+        assert_eq!(shell.tabs.len(), 2);
+        let opened = shell.tabs[shell.active]
+            .diagram()
+            .expect("the target opens on its canvas");
+        assert!(opened.opened.body_path.ends_with("other.mm"));
+        assert_eq!(opened.selection, ["ID_o2"]);
+        assert_eq!(std::fs::read_to_string(folder.path().join("ideas.mm")).unwrap(), ideas);
+        assert_eq!(std::fs::read_to_string(folder.path().join("other.mm")).unwrap(), other);
     }
 
     /// A person who opens a document keeps today's tool (etalii.adp spec 067, FR-010): the Databricks and Wardley map
@@ -3022,11 +3086,15 @@ mod tests {
             table.refusal
         );
         table.write_behind();
-        let provinces = std::fs::read_to_string(folder.path().join("provinces.yaml")).unwrap();
-        assert!(provinces.contains("Cities nearby"), "the other table has its side");
+        // Two-way is the relation's backlinkName, its backlinks shown in the other table and stored in neither file
+        // (etalii.adp spec 089): the other table is not written.
+        let theirs = std::fs::read(folder.path().join("provinces.yaml")).unwrap();
+        let cities = std::fs::read_to_string(folder.path().join("cities.yaml")).unwrap();
+        assert!(cities.contains("backlinkName: Cities nearby"), "{cities}");
         table.undo().expect("undone");
-        let provinces = std::fs::read_to_string(folder.path().join("provinces.yaml")).unwrap();
-        assert!(!provinces.contains("Cities nearby"), "one undo takes both sides back");
+        let cities = std::fs::read_to_string(folder.path().join("cities.yaml")).unwrap();
+        assert!(!cities.contains("Cities nearby"), "one undo takes the relation back");
+        assert_eq!(theirs, std::fs::read(folder.path().join("provinces.yaml")).unwrap());
     }
 
     #[test]

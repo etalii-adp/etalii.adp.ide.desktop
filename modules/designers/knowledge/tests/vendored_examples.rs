@@ -1,8 +1,8 @@
 //! Every example document vendored from etalii.adp under `definitions/designers/examples/`, opened as the desktop
 //! host opens it: its DED envelope says which designer type it is, and a knowledge file is read by this module with
-//! nothing to report, the same table in each of its three formats. The Markdown document is the Hierarchical
-//! Requirement Designer's, which the standalone host at 8b6ccfc has no module for; it is recognised and opens
-//! read-only, with the reason.
+//! nothing to report, the same table in each of its three formats. The Markdown documents are the Hierarchical
+//! Requirement Designer's and the post-incident review designer's, which the standalone host at 8b6ccfc has no module
+//! for; each is recognised and opens read-only, with the reason.
 
 mod common;
 
@@ -10,6 +10,7 @@ use std::path::PathBuf;
 
 use adp_designer_knowledge::{KnowledgeBody, KnowledgeSession, ORIGIN, validator};
 use adp_desl::DedEnvelope;
+use adp_desl::table::model::TableChange;
 use adp_desl::table::session::DesignerSession;
 use common::describe;
 
@@ -26,17 +27,18 @@ fn examples() -> Vec<PathBuf> {
 #[test]
 fn every_vendored_example_document_names_its_designer_type() {
     let all = examples();
-    assert_eq!(4, all.len(), "{all:?}");
+    assert_eq!(7, all.len(), "{all:?}");
     for path in all {
         let name = path.file_name().and_then(|n| n.to_str()).expect("a name").to_owned();
         let envelope = DedEnvelope::read(&std::fs::read(&path).expect("read"), &name).expect("an envelope");
         let installed = |origin: &str| origin == ORIGIN;
         match envelope.designer.as_str() {
             ORIGIN => assert_eq!(None, envelope.read_only_reason(installed), "{name}"),
-            "etalii/hierarchical-requirement" => {
+            // The Markdown designers the standalone host at 8b6ccfc has no module for: recognised, and read-only.
+            designer @ ("etalii/hierarchical-requirement" | "etalii/post-incident-review") => {
                 assert!(name.ends_with(".md"));
                 let reason = envelope.read_only_reason(installed).expect("read-only");
-                assert!(reason.contains("'etalii/hierarchical-requirement'"), "{reason}");
+                assert!(reason.contains(&format!("'{designer}'")), "{reason}");
             }
             other => panic!("{name} names {other}"),
         }
@@ -46,9 +48,11 @@ fn every_vendored_example_document_names_its_designer_type() {
 #[test]
 fn every_vendored_knowledge_file_reads_with_nothing_to_report_and_is_one_table() {
     let mut tables = Vec::new();
+    // The cities in each of the three formats; provinces.yaml is the table their relation names (spec 089).
     for path in examples()
         .into_iter()
         .filter(|p| p.extension().is_some_and(|e| e != "md"))
+        .filter(|p| p.file_stem().is_some_and(|s| s == "cities"))
     {
         let bytes = std::fs::read(&path).expect("read");
         let body = KnowledgeBody::read(bytes.clone(), &path.to_string_lossy());
@@ -70,13 +74,26 @@ fn every_vendored_knowledge_file_reads_with_nothing_to_report_and_is_one_table()
 }
 
 #[test]
-fn a_vendored_knowledge_file_opens_in_a_session_and_says_its_relation_has_no_target_here() {
-    // The vendored examples come without `provinces.yaml`, the table their relation names.
-    let session = KnowledgeSession::new(common::vendor().join("definitions/designers/examples/cities.yaml"));
+fn a_vendored_knowledge_file_opens_in_a_session_and_its_relation_resolves_by_link_beside_it() {
+    // The vendored examples hold `provinces.yaml` too, which the cities' relation names by a link to its document.
+    let mut session = KnowledgeSession::new(common::vendor().join("definitions/designers/examples/cities.yaml"));
     let baseline = session.baseline();
     assert_eq!("Cities", baseline.title);
     assert_eq!("v1", baseline.settings.view_id);
     assert_eq!("p2", baseline.settings.group_by);
-    let codes: Vec<&str> = baseline.findings.iter().map(|f| f.code.as_str()).collect();
-    assert_eq!(vec![validator::UNRESOLVED_TARGET], codes);
+    assert!(baseline.findings.is_empty(), "{:?}", baseline.findings);
+    // The related province is shown by its title.
+    session.set_window(0, usize::MAX);
+    let labels: Vec<String> = session
+        .take_changes()
+        .into_iter()
+        .filter_map(|c| match c {
+            TableChange::Rows { rows, .. } => Some(rows),
+            _ => None,
+        })
+        .flatten()
+        .filter_map(|r| r.cell("p5").map(|c| c.labels.clone()))
+        .flatten()
+        .collect();
+    assert!(labels.contains(&"Noord-Holland".to_owned()), "{labels:?}");
 }

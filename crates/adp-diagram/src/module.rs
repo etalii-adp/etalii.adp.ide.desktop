@@ -27,7 +27,7 @@ use std::fmt;
 use std::path::Path;
 use std::rc::Rc;
 
-use adp_cel::Map;
+use adp_cel::{Map, Value};
 use adp_context::{ActionGroup, PropertyRow};
 use adp_disl::derivation::finding::DislReaderFinding;
 use adp_disl::{
@@ -168,6 +168,13 @@ pub trait DiagramModule {
         None
     }
 
+    /// Whether a drawing reads [`DiagramModule::view_of`] for an element the view is not bound to, so that the state a
+    /// description starts every view in is drawn from the first (a pipeline's stages closed): a description's runtime
+    /// does; a hand-written module draws what it binds. False by default.
+    fn draws_initial_views(&self) -> bool {
+        false
+    }
+
     /// Whether the session runs the specification's change rules on a property it sets (DISL sections 8.4, 9.2): a
     /// description's runtime does, where a hand-written module does that work in [`DiagramModule::written`]. False by
     /// default, so a person's tool writes what it always has.
@@ -289,6 +296,57 @@ pub trait DiagramModule {
         None
     }
 
+    /// Where the place `(x, y)` of element `id` is kept, when the module keeps it in the body rather than in the
+    /// registration (DISL section 11.6, `view.bind`): none to leave it to the registration, `Some(None)` to keep it
+    /// nowhere, else the body's change. `created` says the element is created in the same edit, as a drop does.
+    fn kept_place(
+        &self,
+        document: &DiagramDocument,
+        id: &str,
+        x: f64,
+        y: f64,
+        created: bool,
+    ) -> Option<Option<adp_fbl::planning::ModelChange>> {
+        let _ = (document, id, x, y, created);
+        None
+    }
+
+    /// The changes of the body that unpin `elements`, or every pinned element for none, when the module keeps pinned
+    /// positions in the body (DISL section 11.6); none when it does not.
+    fn kept_unpin(
+        &self,
+        document: &DiagramDocument,
+        elements: Option<&[String]>,
+    ) -> Option<Vec<adp_fbl::planning::ModelChange>> {
+        let _ = (document, elements);
+        None
+    }
+
+    /// The changes of the body that fold (or unfold) the group `key` of `element`, when the module keeps group states
+    /// in the body (DISL 0.11, `view.bind.groups`); none when it does not.
+    fn kept_fold(
+        &self,
+        document: &DiagramDocument,
+        element: &DislElement,
+        key: &str,
+        folded: bool,
+    ) -> Option<Vec<adp_fbl::planning::ModelChange>> {
+        let _ = (document, element, key, folded);
+        None
+    }
+
+    /// The change of the body that sets the canvas filter `filter` to `value`, when the module keeps that filter in
+    /// the body (DISL 0.4, `view.bind.filters`); none when it does not.
+    fn kept_filter(
+        &self,
+        document: &DiagramDocument,
+        filter: &str,
+        value: &Value,
+    ) -> Option<adp_fbl::planning::ModelChange> {
+        let _ = (document, filter, value);
+        None
+    }
+
     /// The line ending a block the registration does not have yet is created with (its `layout:` on a first
     /// placement), in place of the registration's own (FBL section 8.3): none for the registration's own. The
     /// standalone host wrote a new `layout:` block with CRLF on every platform (`AdpFileWriter.NewLine`).
@@ -314,6 +372,35 @@ pub trait DiagramModule {
     /// rather than the model's. None for the specification's findings as the session reports them.
     fn problems(&self, _document: &DiagramDocument, _options: DislConstraintOptions) -> Option<Vec<DiagramProblem>> {
         None
+    }
+
+    /// The kinds of element another tool may add to a document of this type by name alone, each as the type it
+    /// creates and the word a person picks it by (etalii.adp spec 092, FR-025: a knowledge relation's *Create*): none
+    /// by default, so a tool type that names no kind is given no element from elsewhere.
+    fn created_kinds(&self) -> Vec<CreatedKind> {
+        Vec::new()
+    }
+
+    /// The change that adds an element of the type `kind` names, under `id` and named `name`, where the tool places an
+    /// element added without a position; none for a kind [`DiagramModule::created_kinds`] does not name.
+    fn creation(&self, _document: &DiagramDocument, _kind: &str, _id: &str, _name: &str) -> Option<DislChange> {
+        None
+    }
+}
+
+/// A kind of element [`DiagramModule::created_kinds`] names: the type it creates and the word a person picks it by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedKind {
+    pub type_name: String,
+    pub label: String,
+}
+
+impl CreatedKind {
+    pub fn new(type_name: impl Into<String>, label: impl Into<String>) -> Self {
+        CreatedKind {
+            type_name: type_name.into(),
+            label: label.into(),
+        }
     }
 }
 

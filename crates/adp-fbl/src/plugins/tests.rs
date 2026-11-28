@@ -442,13 +442,31 @@ fn a_plugin_body_hands_the_change_to_its_plugin_as_it_was_made() {
 }
 
 // The standalone host refuses all three changes on a declared binding; since FBL 0.2 (section 6.4) a declared
-// binding plans an add at an index and a move as a plugin does, and only the retype is still refused here.
+// binding plans an add at an index and a move as a plugin does, and a retype where a rule of the new type reads the
+// same entry: the entry stays and the values the retype gives are set on it. Any other retype is still refused.
 
 #[test]
-fn a_declared_binding_refuses_a_retype_and_writes_nothing() {
+fn a_declared_binding_retypes_an_entry_a_rule_of_the_new_type_reads_by_setting_what_the_retype_gives() {
     let mut body = timeline_body(TIMELINE);
 
     let result = body.change(&change_of("retype"));
+
+    assert!(matches!(result, PlanResult::Planned(_)), "{result:?}");
+    assert_eq!(
+        String::from_utf8(body.bytes().to_vec()).unwrap(),
+        TIMELINE.replace("    start:", "    end: 2026-02-01\n    start:")
+    );
+}
+
+#[test]
+fn a_declared_binding_refuses_a_retype_to_a_type_no_rule_reads_the_entry_as() {
+    let mut body = timeline_body(TIMELINE);
+
+    let result = body.change(&ModelChange::Retype {
+        id: "a".into(),
+        type_name: "Nothing".into(),
+        attributes: map(&[]),
+    });
 
     let PlanResult::Refused(reason) = result else {
         panic!("{result:?}");
@@ -1420,4 +1438,39 @@ fn a_folder_held_in_memory_without_its_plugin_says_the_plugin_is_missing() {
 
     assert!(model.elements.is_empty());
     assert_eq!(model.findings[0].code, codes::PLUGIN_MISSING);
+}
+
+/// FBL 0.26: a folder held in memory hands a plugin that asks for it, with `body.listing`, every folder that holds a
+/// file and every file the file rules do not select, without bytes, in ordinal order.
+#[test]
+fn a_folder_held_in_memory_hands_its_listing_with_body_listing() {
+    let binding = loaded(
+        &format!(
+            r#"{{ "fbl": "0.1", "bindings": {{ "notes": {{
+  "claims": {{ "names": ["index.txt"] }},
+  "body": {{
+    "kind": "folder",
+    "recognise": {{ "all": ["index.txt"] }},
+    "files": [ {{ "name": "pages", "glob": "pages/*.txt", "family": "lines" }} ],
+    "ignore": [".git/**"],
+    "listing": true
+  }},
+  "reader": {{ "plugin": "{FOLDER_PLUGIN_ID}", "version": "^0.1.0" }}
+}} }} }}"#
+        ),
+        "notes",
+    );
+    let plugin = Rc::new(RecordingFolderPlugin::new(FOLDER_PLUGIN_ID));
+    let files = held_folder(&[
+        ("index.txt", "index"),
+        ("pages/a.txt", "a"),
+        ("pages/deep/b.bin", "b"),
+        (".git/HEAD", "never"),
+    ]);
+    let reader: Rc<dyn PersistencePlugin> = plugin.clone();
+    FolderBody::read_held(&binding, Some(reader), &FblOptions::default(), &files);
+    assert_eq!(
+        plugin.reads.borrow()[0].supplementary_entries,
+        ["index.txt", "pages/", "pages/deep/", "pages/deep/b.bin"]
+    );
 }

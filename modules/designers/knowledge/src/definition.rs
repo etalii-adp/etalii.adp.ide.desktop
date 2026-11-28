@@ -100,24 +100,23 @@ pub fn derive_id(request: &IdRequest<'_>) -> Option<String> {
         }
         "cell" => format!("{parent}/{}", text("property")),
         "cellOption" => format!("{parent}/{}", text("option")),
-        "cellRow" => format!("{parent}/{}", text("row")),
+        // A related row's item is its row's element id, the link's part between `#` and the first `.` or `=` (FBL
+        // section 17.1), so that refreshing the cached name keeps it; a file made before links holds the bare id.
+        "cellRow" => {
+            let row = text("row");
+            let id = match row.split_once('#') {
+                Some((_, element)) => element.split(['.', '=']).next().unwrap_or_default().to_owned(),
+                None => row,
+            };
+            format!("{parent}/{id}")
+        }
         _ => return None,
     })
 }
 
-/// A new id: a ShortGuid, a version 4 GUID written as 25 characters of base 36, never reused and never derived
-/// from anything that could change (`knowledge.des`, `persistence.ids`).
+/// A new id: 8 characters of base 36, never reused and never derived from anything that could change
+/// (`knowledge.des`, `persistence.ids` and `persistence.documentId`: `nanoid`, spec 089 FR-001 and FR-003). The
+/// ShortGuids of 25 characters earlier versions wrote are kept as written.
 pub fn new_id() -> String {
-    let mut value = uuid::Uuid::new_v4().as_u128();
-    let mut digits = Vec::with_capacity(25);
-    while value > 0 {
-        let digit = (value % 36) as u8;
-        digits.push(if digit < 10 { b'0' + digit } else { b'a' + digit - 10 });
-        value /= 36;
-    }
-    while digits.len() < 25 {
-        digits.push(b'0');
-    }
-    digits.reverse();
-    String::from_utf8(digits).expect("base 36 is ASCII")
+    adp_links::nanoid(adp_links::BASE36, 8)
 }

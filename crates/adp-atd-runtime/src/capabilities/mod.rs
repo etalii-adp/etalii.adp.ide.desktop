@@ -4,13 +4,17 @@
 //! one this host does not provide is absent, and the gestures that need it are refused.
 
 pub mod banded_grid;
+pub mod banded_layers;
 pub mod bands;
+pub mod crossing_order;
 pub mod depth_columns;
+pub mod flow_relaxation;
 pub mod forward_bezier;
 pub mod grid;
 pub mod layered_columns;
 pub mod layered_regions;
 pub mod markdown;
+pub mod nested_grid;
 pub mod ranked_boundaries;
 pub mod ranked_columns;
 pub mod ring;
@@ -27,6 +31,12 @@ use adp_fbl::plugins::PersistencePlugin;
 use adp_scene::scene::{RouteEnds, RoutePlugins};
 use adp_scene::{Path, Point};
 use serde_json::{Map, Value as Json, json};
+
+/// Named numbers by node or edge id, each its names and numbers.
+pub type Values = Vec<(String, Vec<(String, f64)>)>;
+
+/// Routes by edge id, each its points in order.
+pub type Routes = Vec<(String, Vec<(f64, f64)>)>;
 
 /// A capability at the `layout` extension point: nodes with their sizes and pins (`$defs/LayoutInput`) to positions
 /// (`$defs/LayoutResult`).
@@ -49,14 +59,39 @@ pub trait LayoutCapability {
         false
     }
 
+    /// Whether the capability is given each node's size as its expressions compute it, unrounded, rather than rounded
+    /// to 0.01: a layout whose geometry is its data (`layout.flowRelaxation`).
+    fn exact_sizes(&self) -> bool {
+        false
+    }
+
     /// Whether the capability keeps a pinned node at its pin (the law `pinnedStay`): one that does not leaves a stored
     /// position to the host, which draws the node there.
     fn consults_pins(&self) -> bool {
         true
     }
 
+    /// The size the capability gives each node it resizes, by id (`$defs/LayoutResult`'s `sizes`): none by default.
+    fn sizes(&self, input: &Json, args: &Json) -> Result<Vec<(String, f64, f64)>, String> {
+        let _ = (input, args);
+        Ok(Vec::new())
+    }
+
+    /// The route the capability gives each edge it routes, by id (`$defs/LayoutResult`'s `routes`): none by default.
+    fn routes(&self, input: &Json, args: &Json) -> Result<Routes, String> {
+        let _ = (input, args);
+        Ok(Vec::new())
+    }
+
+    /// The numbers the capability gives each node or edge it places, by id and then by name (`$defs/LayoutResult`'s
+    /// `values`, ATD §8.8): none by default.
+    fn values(&self, input: &Json, args: &Json) -> Result<Values, String> {
+        let _ = (input, args);
+        Ok(Vec::new())
+    }
+
     /// `$defs/LayoutResult` for `input` and the capability's `args`, the defaults filling what `args` leaves out: the
-    /// corners rounded to 0.01, as the contract states.
+    /// corners rounded to 0.01, as the contract states, and the sizes and routes it gives where it gives any.
     fn layout(&self, input: &Json, args: &Json) -> Result<Json, String> {
         let positions: Map<String, Json> = self
             .place(input, args)?
@@ -68,7 +103,48 @@ pub trait LayoutCapability {
                 )
             })
             .collect();
-        Ok(json!({ "positions": positions }))
+        let sizes: Map<String, Json> = self
+            .sizes(input, args)?
+            .into_iter()
+            .map(|(id, width, height)| {
+                let round = two_sided_tree::round2;
+                (id, json!({"width": round(width), "height": round(height)}))
+            })
+            .collect();
+        let routes: Map<String, Json> = self
+            .routes(input, args)?
+            .into_iter()
+            .map(|(id, points)| {
+                let round = two_sided_tree::round2;
+                let points: Vec<Json> = points
+                    .into_iter()
+                    .map(|(x, y)| json!({"x": round(x), "y": round(y)}))
+                    .collect();
+                (id, Json::Array(points))
+            })
+            .collect();
+        let mut result = Map::new();
+        result.insert("positions".into(), Json::Object(positions));
+        if !sizes.is_empty() {
+            result.insert("sizes".into(), Json::Object(sizes));
+        }
+        if !routes.is_empty() {
+            result.insert("routes".into(), Json::Object(routes));
+        }
+        let values: Map<String, Json> = self
+            .values(input, args)?
+            .into_iter()
+            .map(|(id, named)| {
+                (
+                    id,
+                    Json::Object(named.into_iter().map(|(k, v)| (k, json!(v))).collect()),
+                )
+            })
+            .collect();
+        if !values.is_empty() {
+            result.insert("values".into(), Json::Object(values));
+        }
+        Ok(Json::Object(result))
     }
 }
 
@@ -318,6 +394,12 @@ pub trait CheckSource {
     fn check(&self, text: &str, document: &str, encoding: &str, files: ProjectFiles<'_>) -> Vec<CheckFinding>;
 }
 
+/// A capability at the `analysis` extension point (ATD §13.3): `$defs/AnalysisInput` to `$defs/AnalysisResult`, derived
+/// elements, relations and findings.
+pub trait AnalysisCapability {
+    fn analyse(&self, input: &Json, args: &Json) -> Result<Json, String>;
+}
+
 /// `arrange.selfOrganising`.
 struct SelfOrganising;
 
@@ -342,6 +424,7 @@ pub struct Capabilities {
     renderers: BTreeMap<&'static str, Rc<dyn RenderCapability>>,
     /// The editors' check sources, each covering the names it lists (ATD §10.2).
     check_sources: Vec<Rc<dyn CheckSource>>,
+    analyses: BTreeMap<&'static str, Rc<dyn AnalysisCapability>>,
 }
 
 impl Capabilities {
@@ -360,8 +443,20 @@ impl Capabilities {
         capabilities.layouts.insert("layout.bands", Rc::new(bands::Bands));
         capabilities
             .layouts
+            .insert("layout.bandedLayers", Rc::new(banded_layers::BandedLayers));
+        capabilities
+            .layouts
             .insert("layout.bandedGrid", Rc::new(banded_grid::BandedGrid));
         capabilities.layouts.insert("layout.grid", Rc::new(grid::Grid));
+        capabilities
+            .layouts
+            .insert("layout.flowRelaxation", Rc::new(flow_relaxation::FlowRelaxation));
+        capabilities
+            .layouts
+            .insert("layout.crossingOrder", Rc::new(crossing_order::CrossingOrder));
+        capabilities
+            .layouts
+            .insert("layout.nestedGrid", Rc::new(nested_grid::NestedGrid));
         capabilities
             .layouts
             .insert("layout.depthColumns", Rc::new(depth_columns::DepthColumns));
@@ -429,6 +524,12 @@ impl Capabilities {
             .cloned()
     }
 
+    /// These capabilities with `analysis` as the analysis capability `name`.
+    pub fn with_analysis(mut self, name: &'static str, analysis: Rc<dyn AnalysisCapability>) -> Self {
+        self.analyses.insert(name, analysis);
+        self
+    }
+
     pub fn layout(&self, name: &str) -> Option<Rc<dyn LayoutCapability>> {
         self.layouts.get(name).cloned()
     }
@@ -456,7 +557,8 @@ impl Capabilities {
             || self.routings.contains_key(name)
             || self.readers.contains_key(name)
             || self.arrangers.contains_key(name)
-            || self.renderers.contains_key(name);
+            || self.renderers.contains_key(name)
+            || self.analyses.contains_key(name);
         provided.then_some(Version(1, 0, 0))
     }
 
@@ -481,6 +583,7 @@ impl Capabilities {
             .chain(self.readers.keys())
             .chain(self.arrangers.keys())
             .chain(self.renderers.keys())
+            .chain(self.analyses.keys())
             .copied()
             .collect();
         names.sort_unstable();
@@ -502,6 +605,9 @@ impl Capabilities {
         }
         if let Some(reader) = self.reader(name) {
             return reader_result(reader.as_ref(), &fixture["input"]);
+        }
+        if let Some(analysis) = self.analyses.get(name) {
+            return analysis.analyse(&fixture["input"], args);
         }
         match self.routing(name) {
             Some(routing) => routing.routing(&fixture["input"], args),
@@ -553,9 +659,16 @@ pub fn reader_result(reader: &dyn PersistencePlugin, input: &Json) -> Result<Jso
             text.as_str().unwrap_or_default().as_bytes().to_vec(),
         ));
     }
+    // FBL 0.26: a folder's listing, the paths the plugin learns of without their bytes.
+    let listing: Vec<String> = input["listing"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| entry.as_str().map(str::to_owned))
+        .collect();
     let read = reader.read(&PluginReadRequest {
         files,
-        supplementary_entries: Vec::new(),
+        supplementary_entries: listing,
     });
     let mut elements = Vec::new();
     let mut relations = Vec::new();

@@ -352,6 +352,13 @@ impl Family {
             .collect()
     }
 
+    /// The text of the root mapping's member `key`, or none.
+    pub(super) fn tree_root_text(&self, key: &str) -> Option<String> {
+        let root = self.tree_root()?;
+        let member = self.member(self.entries[root].tree().value, key)?;
+        Some(self.value_of(member).text.clone())
+    }
+
     pub(super) fn tree_header_holds(&self, header: &HeaderSettings) -> bool {
         let Some(key) = &header.key else { return true };
         let Some(root) = self.tree_root() else { return false };
@@ -359,7 +366,12 @@ impl Family {
             return false;
         };
         let Some(expected) = &header.value else { return true };
-        scalar_text(expected) == self.value_of(member).text
+        let written = &self.value_of(member).text;
+        // FBL 0.23 (section 5.6): a list accepts any of its values, the versions of a format a binding knows.
+        match expected.as_array() {
+            Some(accepted) => accepted.iter().any(|value| scalar_text(value) == *written),
+            None => scalar_text(expected) == *written,
+        }
     }
 
     /// The mapping a slot is read in: the entry's own, or the one `child` reaches from it.

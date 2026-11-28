@@ -11,7 +11,10 @@ use crate::model::{FblModel, Finding, FindingSeverity, SourceLocation, codes};
 use crate::planning::{ModelChange, PlanResult, PlannedEdit};
 use crate::splice::Splice;
 
-use super::{PersistencePlugin, PluginFile, PluginPlanRequest, PluginPlanResult, PluginReadRequest, PluginReadResult};
+use super::{
+    DOCUMENT_ID_ATTRIBUTE, PersistencePlugin, PluginFile, PluginPlanRequest, PluginPlanResult, PluginReadRequest,
+    PluginReadResult,
+};
 
 /// One open file body whose binding names a plugin: its bytes, the plugin's last reading, and its one history.
 pub struct PluginBody {
@@ -19,6 +22,9 @@ pub struct PluginBody {
     binding: Rc<FblBinding>,
     plugin: Option<Rc<dyn PersistencePlugin>>,
     file_name: String,
+    /// The files handed to the plugin beside the body, by their paths relative to the body's folder: what a reader
+    /// follows from the body (a solution's project files), where the host holds them (ATD's reader input `files`).
+    beside: Vec<PluginFile>,
     last: PluginReadResult,
 }
 
@@ -52,10 +58,35 @@ impl PluginBody {
             binding,
             plugin,
             file_name: file_name.to_owned(),
+            beside: Vec::new(),
             last: PluginReadResult::default(),
         };
         body.reread();
         Ok(body)
+    }
+
+    /// [`PluginBody::open`] with the files `beside` handed to the plugin after the body, each by its path relative to
+    /// the body's folder.
+    pub fn open_beside(
+        bytes: Vec<u8>,
+        binding: Rc<FblBinding>,
+        plugin: Option<Rc<dyn PersistencePlugin>>,
+        file_name: &str,
+        beside: Vec<PluginFile>,
+    ) -> Result<PluginBody, String> {
+        let mut body = PluginBody::open(bytes, binding, plugin, file_name)?;
+        if !beside.is_empty() {
+            body.beside = beside;
+            body.reread();
+        }
+        Ok(body)
+    }
+
+    /// The body, then the files beside it.
+    fn handed(&self) -> Vec<PluginFile> {
+        let mut files = vec![PluginFile::new("", self.file.bytes().to_vec())];
+        files.extend(self.beside.iter().cloned());
+        files
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -67,6 +98,7 @@ impl PluginBody {
             elements: self.last.elements.clone(),
             findings: self.last.findings.clone(),
             unreadable: self.last.unreadable,
+            document_id: document_id_of(&self.last),
             ..FblModel::default()
         }
     }
@@ -99,7 +131,7 @@ impl PluginBody {
         if matches!(change, ModelChange::Save) {
             return PlanResult::Planned(PlannedEdit::default());
         }
-        let files = [PluginFile::new("", self.file.bytes().to_vec())];
+        let files = self.handed();
         let result = plugin.plan(&PluginPlanRequest {
             files: &files,
             last: &self.last,
@@ -190,7 +222,7 @@ impl PluginBody {
                 false,
             ),
             Some(plugin) => plugin.read(&PluginReadRequest {
-                files: vec![PluginFile::new("", self.file.bytes().to_vec())],
+                files: self.handed(),
                 supplementary_entries: Vec::new(),
             }),
         };
@@ -218,4 +250,14 @@ fn record(splice: &Splice) -> String {
         "Splice {{ Operation = {:?}, Start = {}, End = {}, Text = {} }}",
         splice.operation, splice.start, splice.end, splice.text
     )
+}
+
+/// *(FBL 0.23)* The document id a plugin reads as the root's attribute `documentId` (FBL section 17.2): the first
+/// element without a parent; none when it holds no id, or an empty one.
+pub(crate) fn document_id_of(read: &PluginReadResult) -> Option<String> {
+    let root = read.elements.iter().find(|e| e.parent_id.is_none() && !e.is_relation)?;
+    match root.attributes.get(DOCUMENT_ID_ATTRIBUTE)? {
+        adp_cel::Value::String(id) if !id.is_empty() => Some(id.clone()),
+        _ => None,
+    }
 }
