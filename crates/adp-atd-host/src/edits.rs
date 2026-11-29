@@ -192,10 +192,10 @@ fn connected(reading: &mut Reading, drawn: &Drawn, request: &Json) -> Result<(),
                 request["toPoint"]["x"].as_f64().unwrap_or(0.0),
                 request["toPoint"]["y"].as_f64().unwrap_or(0.0),
             );
-            let (x, y) = drawn.drop_mapping.point_to_domain(at);
+            // A described tool's operations read the point of the canvas itself.
             reading
                 .session
-                .connect_to_new(&mut reading.workspace, &relation, source, x, y, ids.as_ref())
+                .connect_to_new(&mut reading.workspace, &relation, source, at.x, at.y, ids.as_ref())
         }
     }
 }
@@ -242,11 +242,11 @@ fn dropped(reading: &mut Reading, request: &Json, confirmed: bool, before: &Hash
         as_action["id"] = json!(element);
         return action(reading, &as_action, confirmed, before);
     }
-    let (x, y) = drawn.drop_mapping.point_to_domain(at);
+    // A described tool's operations read the point of the canvas itself.
     let ids = ids_of(reading);
     match reading
         .session
-        .drop_tool(&mut reading.workspace, entry, x, y, ids.as_ref())
+        .drop_tool(&mut reading.workspace, entry, at.x, at.y, ids.as_ref())
     {
         Ok(()) => applied(reading, before),
         Err(sentence) => refused(sentence),
@@ -264,6 +264,15 @@ fn action(reading: &mut Reading, request: &Json, confirmed: bool, before: &HashS
             y: request["y"].as_f64().unwrap_or(0.0),
         },
     };
+    // An entry that edits a label asks its text in place over the element, and is then made as a rename.
+    if answer_of(request).is_none()
+        && let ActionTarget::Element(id) = &target
+        && reading
+            .session
+            .edits_label(reading.workspace.documents(), &target, action_id)
+    {
+        return json!({ "kind": "editInPlace", "id": id, "multiline": false });
+    }
     let ids = ids_of(reading);
     let outcome = reading
         .session
@@ -372,13 +381,8 @@ fn applied(reading: &mut Reading, before: &HashSet<String>) -> Json {
         .filter(|step| step.file == EditedFile::Body)
         .collect();
     let splices: Vec<Json> = match body_steps.as_slice() {
-        [] if after == reading.text.as_bytes() => Vec::new(),
-        [one] => one
-            .splices
-            .iter()
-            .map(|s| json!({ "offset": s.start, "length": s.end - s.start, "text": s.text }))
-            .collect(),
-        _ => changed_range(reading.text.as_bytes(), after).into_iter().collect(),
+        [] => changed_range(reading.text.as_bytes(), after).into_iter().collect(),
+        steps => composed(reading.text.len(), steps),
     };
     let mut outcome = json!({ "kind": "applied", "splices": splices });
     let registration = document
@@ -398,6 +402,106 @@ fn applied(reading: &mut Reading, before: &HashSet<String>) -> Json {
         outcome["select"] = json!(one);
     }
     outcome
+}
+
+/// A stretch of a text as its steps leave it: bytes of the text as it was, or text a step put in.
+enum Piece {
+    Kept { start: usize, end: usize },
+    Put(String),
+}
+
+impl Piece {
+    fn len(&self) -> usize {
+        match self {
+            Piece::Kept { start, end } => end - start,
+            Piece::Put(text) => text.len(),
+        }
+    }
+
+    /// The piece cut at `at` bytes into it.
+    fn cut(self, at: usize) -> (Piece, Piece) {
+        match self {
+            Piece::Kept { start, end } => (
+                Piece::Kept { start, end: start + at },
+                Piece::Kept { start: start + at, end },
+            ),
+            Piece::Put(text) => {
+                let (head, tail) = text.split_at(at);
+                (Piece::Put(head.to_owned()), Piece::Put(tail.to_owned()))
+            }
+        }
+    }
+}
+
+/// The splices of several steps as splices of the text as it was before the first: each step's splices are ranges
+/// of what the step before left, so the text is followed as pieces of the original and of what was put in, and
+/// what lies between two kept stretches is one splice.
+fn composed(length: usize, steps: &[&adp_diagram::document::EditStep]) -> Vec<Json> {
+    let mut pieces = vec![Piece::Kept { start: 0, end: length }];
+    for step in steps {
+        // From the last to the first, so that a splice does not move the ranges of those before it.
+        let mut splices: Vec<_> = step.splices.iter().collect();
+        splices.sort_by_key(|s| std::cmp::Reverse(s.start));
+        for splice in splices {
+            let mut next = Vec::with_capacity(pieces.len() + 2);
+            let mut at = 0;
+            let mut put = false;
+            for piece in pieces {
+                let (from, to) = (at, at + piece.len());
+                at = to;
+                if to <= splice.start || from >= splice.end {
+                    // Wholly outside the range; the new text goes in before the first piece at or after its start.
+                    if !put && from >= splice.start {
+                        next.push(Piece::Put(splice.text.clone()));
+                        put = true;
+                    }
+                    next.push(piece);
+                    continue;
+                }
+                let head = splice.start.saturating_sub(from);
+                let tail = to.saturating_sub(splice.end);
+                let (before, rest) = piece.cut(head);
+                if before.len() > 0 {
+                    next.push(before);
+                }
+                if !put {
+                    next.push(Piece::Put(splice.text.clone()));
+                    put = true;
+                }
+                let kept = rest.len() - tail;
+                let (_, after) = rest.cut(kept);
+                if after.len() > 0 {
+                    next.push(after);
+                }
+            }
+            if !put {
+                next.push(Piece::Put(splice.text.clone()));
+            }
+            pieces = next;
+        }
+    }
+    // What lies between two kept stretches, and what was put there, is one splice of the original.
+    let mut splices = Vec::new();
+    let mut origin = 0;
+    let mut text = String::new();
+    let flush = |from: usize, to: usize, text: &mut String, splices: &mut Vec<Json>| {
+        if to > from || !text.is_empty() {
+            splices.push(json!({ "offset": from, "length": to - from, "text": std::mem::take(text) }));
+        }
+    };
+    for piece in &pieces {
+        match piece {
+            Piece::Kept { start, end } => {
+                if end > start {
+                    flush(origin, *start, &mut text, &mut splices);
+                    origin = *end;
+                }
+            }
+            Piece::Put(put) => text.push_str(put),
+        }
+    }
+    flush(origin, length, &mut text, &mut splices);
+    splices
 }
 
 /// The one range in which `before` and `after` differ, as a splice of `before`, on character boundaries; none when
@@ -425,4 +529,16 @@ fn changed_range(before: &[u8], after: &[u8]) -> Option<Json> {
         "length": before.len() - tail - start,
         "text": String::from_utf8_lossy(&after[start..after.len() - tail]),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_text_that_changed_in_one_place_is_one_splice_on_character_boundaries() {
+        let range = changed_range("aé b".as_bytes(), "aè b".as_bytes()).unwrap();
+        assert_eq!(range, json!({ "offset": 1, "length": 2, "text": "è" }));
+        assert!(changed_range(b"same", b"same").is_none());
+    }
 }

@@ -1304,6 +1304,18 @@ impl DiagramSession {
             .or_else(|| definition.operation_entry(&menu, &self.env, action_id))
     }
 
+    /// Whether action `action_id` of `target`'s menu edits the element's label: what it asks is then the label's text,
+    /// which a canvas asks in place over the element.
+    pub fn edits_label(&self, documents: &DiagramDocuments, target: &ActionTarget, action_id: &str) -> bool {
+        self.view.is_none()
+            && matches!(target, ActionTarget::Element(_))
+            && self
+                .document(documents)
+                .ok()
+                .and_then(|document| self.entry(document, target, action_id))
+                .is_some_and(|entry| entry.kind == "editLabel")
+    }
+
     /// Runs action `action_id` of `target`'s menu: an operation is run by the specification's behaviour and written
     /// as one command, a deletion asks its confirmation first when the specification states one. Executing an action
     /// only finds the actions its target offers.

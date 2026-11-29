@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use adp_diagram::ElementKind;
 use adp_disl::DislEnv;
-use adp_drawing::placement::{self, Mapping, Placed, Scales};
+use adp_drawing::placement::{self, Placed};
 use adp_scene::definition::compartments::Folding;
 use adp_scene::definition::labels::TextAnchor;
 use adp_scene::notation::catalog::MarkerKind;
@@ -32,8 +32,6 @@ const LINE: f64 = 1.3;
 pub(crate) struct Drawn {
     pub scene: Scene,
     pub placed: Placed,
-    /// How a point of the canvas with nothing on it reads in the diagram's units.
-    pub drop_mapping: Mapping,
     pub definition: DiagramDefinition,
     /// The value of every token of the theme in each of its two modes.
     pub tokens: BTreeMap<String, (Option<String>, Option<String>)>,
@@ -118,14 +116,6 @@ pub(crate) fn draw(reading: &Reading) -> Result<Drawn, String> {
         shown: None,
     };
     let scene = build_scene(&definition, &evaluator, diagram, &placed.rects, &options);
-    let drop_mapping = placement::drop_mapping(
-        specification,
-        diagram,
-        Scales {
-            time: time_scale,
-            module: module.is_some_and(|m| m.position_at(0.0, 0.0).is_some()),
-        },
-    );
     // Every token a colour of the scene names, in the two modes a host draws in.
     let (light, dark) = (
         Theme::of(&definition.specification, Some("light")),
@@ -152,7 +142,6 @@ pub(crate) fn draw(reading: &Reading) -> Result<Drawn, String> {
     Ok(Drawn {
         scene,
         placed,
-        drop_mapping,
         definition,
         tokens,
     })
@@ -201,37 +190,177 @@ fn style_of(shape: &ShapePrimitive) -> Json {
     Json::Object(style)
 }
 
-/// A path's steps as the frame's; an arc, which the frame has no step for, as the lines along it.
+/// A path's steps as the frame's; an arc, which the frame has no step for, as the cubic curves that follow it.
 fn commands(path: &Path) -> Vec<Json> {
     let point = |op: &str, to: &Point| json!({ "op": op, "x": round(to.x), "y": round(to.y) });
-    if path.commands.iter().any(|c| matches!(c, PathCommand::ArcTo { .. })) {
-        let mut steps: Vec<Json> = path
-            .points_every(2.0)
-            .iter()
-            .enumerate()
-            .map(|(index, to)| point(if index == 0 { "M" } else { "L" }, to))
-            .collect();
-        if matches!(path.commands.last(), Some(PathCommand::Close)) {
-            steps.push(json!({ "op": "Z" }));
+    let cubic = |first: &Point, second: &Point, to: &Point| {
+        json!({
+            "op": "C", "c1x": round(first.x), "c1y": round(first.y), "c2x": round(second.x),
+            "c2y": round(second.y), "x": round(to.x), "y": round(to.y),
+        })
+    };
+    let mut steps = Vec::new();
+    let (mut at, mut start) = (Point::new(0.0, 0.0), Point::new(0.0, 0.0));
+    for command in &path.commands {
+        match command {
+            PathCommand::MoveTo(to) => {
+                steps.push(point("M", to));
+                (at, start) = (*to, *to);
+            }
+            PathCommand::LineTo(to) => {
+                steps.push(point("L", to));
+                at = *to;
+            }
+            PathCommand::QuadTo { control, to } => {
+                steps.push(json!({
+                    "op": "Q", "cx": round(control.x), "cy": round(control.y), "x": round(to.x), "y": round(to.y),
+                }));
+                at = *to;
+            }
+            PathCommand::CubicTo { first, second, to } => {
+                steps.push(cubic(first, second, to));
+                at = *to;
+            }
+            PathCommand::ArcTo {
+                rx,
+                ry,
+                rotation,
+                large_arc,
+                sweep,
+                to,
+            } => {
+                for (first, second, end) in arc_cubics(at, (*rx, *ry), *rotation, *large_arc, *sweep, *to) {
+                    steps.push(cubic(&first, &second, &end));
+                }
+                at = *to;
+            }
+            PathCommand::Close => {
+                steps.push(json!({ "op": "Z" }));
+                at = start;
+            }
         }
-        return steps;
     }
-    path.commands
-        .iter()
-        .map(|command| match command {
-            PathCommand::MoveTo(to) => point("M", to),
-            PathCommand::LineTo(to) => point("L", to),
-            PathCommand::QuadTo { control, to } => json!({
-                "op": "Q", "cx": round(control.x), "cy": round(control.y), "x": round(to.x), "y": round(to.y),
-            }),
-            PathCommand::CubicTo { first, second, to } => json!({
-                "op": "C", "c1x": round(first.x), "c1y": round(first.y), "c2x": round(second.x),
-                "c2y": round(second.y), "x": round(to.x), "y": round(to.y),
-            }),
-            PathCommand::ArcTo { to, .. } => point("L", to),
-            PathCommand::Close => json!({ "op": "Z" }),
+    steps
+}
+
+/// An elliptical arc from `from` to `to`, as SVG states one, as cubic curves of a quarter turn at most (SVG 1.1,
+/// appendix F.6); a straight line where it has no radius.
+fn arc_cubics(
+    from: Point,
+    radii: (f64, f64),
+    rotation: f64,
+    large_arc: bool,
+    sweep: bool,
+    to: Point,
+) -> Vec<(Point, Point, Point)> {
+    let (mut rx, mut ry) = (radii.0.abs(), radii.1.abs());
+    if rx == 0.0 || ry == 0.0 || (from.x == to.x && from.y == to.y) {
+        return vec![(from, to, to)];
+    }
+    let (sin, cos) = rotation.to_radians().sin_cos();
+    let (dx, dy) = ((from.x - to.x) / 2.0, (from.y - to.y) / 2.0);
+    let (x1, y1) = (cos * dx + sin * dy, -sin * dx + cos * dy);
+    let scale = (x1 * x1) / (rx * rx) + (y1 * y1) / (ry * ry);
+    if scale > 1.0 {
+        rx *= scale.sqrt();
+        ry *= scale.sqrt();
+    }
+    let numerator = (rx * rx * ry * ry - rx * rx * y1 * y1 - ry * ry * x1 * x1).max(0.0);
+    let denominator = rx * rx * y1 * y1 + ry * ry * x1 * x1;
+    let factor = if denominator == 0.0 {
+        0.0
+    } else {
+        (numerator / denominator).sqrt()
+    };
+    let factor = if large_arc == sweep { -factor } else { factor };
+    let (cx1, cy1) = (factor * rx * y1 / ry, -factor * ry * x1 / rx);
+    let (cx, cy) = (
+        cos * cx1 - sin * cy1 + (from.x + to.x) / 2.0,
+        sin * cx1 + cos * cy1 + (from.y + to.y) / 2.0,
+    );
+    let angle = |ux: f64, uy: f64, vx: f64, vy: f64| (ux * vy - uy * vx).atan2(ux * vx + uy * vy);
+    let start = angle(1.0, 0.0, (x1 - cx1) / rx, (y1 - cy1) / ry);
+    let mut turn = angle((x1 - cx1) / rx, (y1 - cy1) / ry, (-x1 - cx1) / rx, (-y1 - cy1) / ry);
+    if !sweep && turn > 0.0 {
+        turn -= std::f64::consts::TAU;
+    } else if sweep && turn < 0.0 {
+        turn += std::f64::consts::TAU;
+    }
+    let pieces = (turn.abs() / std::f64::consts::FRAC_PI_2 - 1e-9).ceil().max(1.0) as usize;
+    let step = turn / pieces as f64;
+    let handle = 4.0 / 3.0 * (step / 4.0).tan();
+    let on = |theta: f64| {
+        let (s, c) = theta.sin_cos();
+        (
+            Point::new(cx + rx * c * cos - ry * s * sin, cy + rx * c * sin + ry * s * cos),
+            // The derivative along the ellipse, which the handles lie along.
+            Point::new(-rx * s * cos - ry * c * sin, -rx * s * sin + ry * c * cos),
+        )
+    };
+    (0..pieces)
+        .map(|index| {
+            let (a, b) = (start + step * index as f64, start + step * (index + 1) as f64);
+            let ((p0, d0), (p1, d1)) = (on(a), on(b));
+            // The last piece ends where the arc is said to end, to the digit.
+            let end = if index + 1 == pieces { to } else { p1 };
+            (
+                Point::new(p0.x + handle * d0.x, p0.y + handle * d0.y),
+                Point::new(p1.x - handle * d1.x, p1.y - handle * d1.y),
+                end,
+            )
         })
         .collect()
+}
+
+#[cfg(test)]
+mod arc_tests {
+    use super::*;
+
+    #[test]
+    fn a_quarter_circle_is_one_cubic_that_ends_where_the_arc_ends_and_passes_through_its_middle() {
+        let cubics = arc_cubics(
+            Point::new(10.0, 0.0),
+            (10.0, 10.0),
+            0.0,
+            false,
+            true,
+            Point::new(0.0, 10.0),
+        );
+        assert_eq!(cubics.len(), 1);
+        let (first, second, end) = cubics[0];
+        assert_eq!((end.x, end.y), (0.0, 10.0));
+        // The curve at its half: one eighth of each end and three eighths of each handle.
+        let (mx, my) = (
+            (10.0 + 3.0 * first.x + 3.0 * second.x + end.x) / 8.0,
+            (0.0 + 3.0 * first.y + 3.0 * second.y + end.y) / 8.0,
+        );
+        let radius = (mx * mx + my * my).sqrt();
+        assert!((radius - 10.0).abs() < 0.01, "{radius}");
+        assert!(
+            (mx - my).abs() < 1e-9,
+            "the middle of a quarter turn lies on the diagonal"
+        );
+    }
+
+    #[test]
+    fn a_half_circle_is_two_cubics_and_an_arc_without_a_radius_is_a_line() {
+        let half = arc_cubics(
+            Point::new(-5.0, 0.0),
+            (5.0, 5.0),
+            0.0,
+            false,
+            true,
+            Point::new(5.0, 0.0),
+        );
+        assert_eq!(half.len(), 2);
+        assert!(
+            (half[0].2.y.abs() - 5.0).abs() < 1e-9,
+            "the two meet at the top or the bottom: {:?}",
+            half[0].2
+        );
+        let line = arc_cubics(Point::new(0.0, 0.0), (0.0, 5.0), 0.0, false, true, Point::new(5.0, 0.0));
+        assert_eq!(line.len(), 1);
+    }
 }
 
 fn shape_of(shape: &ShapePrimitive, name: &str) -> Json {
