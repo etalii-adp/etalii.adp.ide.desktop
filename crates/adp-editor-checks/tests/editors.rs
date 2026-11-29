@@ -48,3 +48,22 @@ fn a_missing_source_is_reported_once_per_case() {
         assert_eq!(result.differences[0].actual, "missing from this host");
     }
 }
+
+/// SC-004: validating an editor's case opens no file and writes none. A case held in memory alone, under a name no
+/// folder has, passes as the one on disk does, and the files on disk are afterwards what they were.
+#[test]
+fn an_editor_case_is_validated_from_its_bytes_alone() {
+    let root = editors().join("json.atd");
+    let checked = check(&FsFiles, &root);
+    let dir = cases_of(&root).into_iter().next().expect("the JSON editor has cases");
+    let on_disk = read_case(&dir).unwrap();
+    let before: Vec<(String, Vec<u8>)> = on_disk.files.iter().map(|(n, b)| (n.clone(), b.clone())).collect();
+    let held = adp_atd_validate::case_of("held-in-memory-only".to_owned(), on_disk.files.clone()).unwrap();
+
+    let results = validate_description(&checked, &host(), std::slice::from_ref(&held)).unwrap();
+
+    assert!(results[0].passed(), "{:?}", results[0].differences);
+    for (name, bytes) in before {
+        assert_eq!(std::fs::read(dir.join(&name)).unwrap(), bytes, "{name}");
+    }
+}
