@@ -119,4 +119,11 @@ fn an_entry_that_edits_a_label_asks_it_in_place_and_a_rename_writes_it() {
     let renamed = json!({ "kind": "rename", "id": "checkout-web", "text": "Shop" });
     let outcome = host.edit(&tool, &source, &renamed, &json!({}), false);
     assert!(spliced(&source, &outcome).contains("label: Shop"));
+    // A relation's label is edited in place too.
+    let relabelled = json!({ "kind": "rename", "id": "r-gateway-identity", "text": "checks tokens with" });
+    let outcome = host.edit(&tool, &source, &relabelled, &json!({}), false);
+    assert!(
+        spliced(&source, &outcome).contains("label: checks tokens with"),
+        "{outcome}"
+    );
 }

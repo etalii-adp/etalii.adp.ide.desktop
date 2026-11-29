@@ -152,7 +152,30 @@ fn moved(reading: &mut Reading, drawn: &Drawn, request: &Json) -> Result<(), Str
 /// Text edited in place: the first label the element draws.
 fn renamed(reading: &mut Reading, drawn: &Drawn, request: &Json) -> Result<(), String> {
     let id = request["id"].as_str().unwrap_or_default();
-    let label = drawn.first_label(id).ok_or("This has no label to rename here.")?;
+    // A node's label by its id, as the scene draws it; a relation's first, as its notation names it.
+    let of_relation = || {
+        let type_name = reading
+            .session
+            .delivered()
+            .iter()
+            .find(|e| e.id == id && e.kind == adp_diagram::ElementKind::Relation)?
+            .element_type
+            .clone();
+        let labels = drawn
+            .definition
+            .specification
+            .root()
+            .get("notation")?
+            .get("edges")?
+            .get(&type_name)?
+            .get("labels")?;
+        let first = labels.as_array()?.first()?;
+        Some(first.get("id").and_then(Json::as_str).unwrap_or("label").to_owned())
+    };
+    let label = drawn
+        .first_label(id)
+        .or_else(of_relation)
+        .ok_or("This has no label to rename here.")?;
     let text = request["text"].as_str().unwrap_or_default();
     reading.session.edit_label(&mut reading.workspace, id, &label, text)
 }
