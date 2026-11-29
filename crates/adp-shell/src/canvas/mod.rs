@@ -101,6 +101,50 @@ pub fn vendor_folder() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor")
 }
 
+/// The tool of the delivered tool description `name` (`definitions/diagrams/<name>.atd` of the vendored catalogue),
+/// run by the ATD runtime with every capability of this host (etalii.adp spec 094). A description that does not
+/// check, or that needs a capability this host does not provide, gives why, and no tool: half a tool is not offered
+/// in the original's place.
+pub fn described_tool(vendor: &Path, name: &str) -> Result<std::rc::Rc<adp_diagram::DiagramTool>, String> {
+    let path = vendor
+        .join("etalii.adp/definitions/diagrams")
+        .join(format!("{name}.atd"));
+    if !path.is_file() {
+        return Err(format!(
+            "The tool description {name}.atd is not delivered with this program."
+        ));
+    }
+    let checked = adp_atd_check::check(&adp_atd_check::FsFiles, &path);
+    let said = |findings: &[adp_atd_check::Finding]| {
+        let lines: Vec<String> = findings.iter().map(|f| format!("{} {}", f.code, f.message)).collect();
+        lines.join("; ")
+    };
+    let errors: Vec<adp_atd_check::Finding> = checked
+        .findings
+        .iter()
+        .filter(|f| f.severity == adp_atd_check::Severity::Error)
+        .cloned()
+        .collect();
+    if !errors.is_empty() {
+        return Err(format!(
+            "The tool description {name}.atd does not check: {}",
+            said(&errors)
+        ));
+    }
+    let symbols = checked
+        .symbols
+        .as_ref()
+        .ok_or_else(|| format!("The tool description {name}.atd could not be read."))?;
+    let runtime = adp_atd_runtime::diagram_tool(&checked.description, symbols, &crate::runtime_host())?;
+    if !runtime.findings.is_empty() {
+        return Err(format!(
+            "The tool description {name}.atd needs what this program does not provide: {}",
+            said(&runtime.findings)
+        ));
+    }
+    Ok(runtime.tool)
+}
+
 /// The diagram tool types of the catalogue and one diagram workspace, with its history, per project.
 pub struct DiagramHost {
     pub tools: DiagramTools,
@@ -128,6 +172,10 @@ impl DiagramHost {
                                     .with_module(adp_diagram_timeline::ORIGIN, adp_diagram_timeline::module())
                                     .with_module(adp_diagram_hype_cycle::ORIGIN, adp_diagram_hype_cycle::module())
                                     .with_module(adp_diagram_causal_loop::ORIGIN, adp_diagram_causal_loop::module())
+                                    .with_described(adp_diagram_causal_loop::ORIGIN, {
+                                        let vendor = vendor.to_path_buf();
+                                        move || described_tool(&vendor, "causal-loop-diagram")
+                                    })
                                     .with_module(adp_diagram_helm_chart::ORIGIN, adp_diagram_helm_chart::module())
                                     .with_module(adp_diagram_sparql::ORIGIN, adp_diagram_sparql::module())
                                     .with_module(
@@ -146,6 +194,15 @@ impl DiagramHost {
             )),
             workspaces: HashMap::new(),
         }
+    }
+
+    /// [`DiagramHost::with_vendor`] with the tool types a person chose to run from their description switched to it.
+    pub fn with_settings(vendor: &Path, settings: &adp_core::state::Settings) -> Self {
+        let mut host = DiagramHost::with_vendor(vendor);
+        for origin in &settings.run_from_description {
+            host.tools.switch(origin, true);
+        }
+        host
     }
 
     /// The diagrams of the project at `root`.

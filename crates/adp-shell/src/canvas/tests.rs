@@ -1401,3 +1401,6 @@ mod double_click;
 
 // Add from another document on the canvas, against the standalone host's bytes (spec 092, T024).
 mod links;
+
+/// The causal loop diagram run from its tool description beside its original (etalii.adp spec 094).
+mod described;
