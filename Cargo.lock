@@ -228,7 +228,8 @@ dependencies = [
  "adp-context",
  "adp-diagram",
  "adp-disl",
- "adp-fbl",
+ "adp-drawing",
+ "adp-scene",
  "serde_json",
 ]
 
@@ -795,6 +796,7 @@ version = "1.0.0"
 dependencies = [
  "adp-diagram",
  "adp-disl",
+ "adp-layout",
  "adp-scene",
  "serde_json",
 ]

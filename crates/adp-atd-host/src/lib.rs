@@ -301,6 +301,19 @@ impl Host {
         Json::Array(flat)
     }
 
+    /// What to show of the document: the frame's `Scene`, drawn as the desktop canvas draws it.
+    pub fn view(&mut self, handle: &str, source: &Json, options: &Json) -> Json {
+        let _ = options;
+        let reading = match self.read(handle, source) {
+            Ok(reading) => reading,
+            Err(error) => return error,
+        };
+        match scene::draw(reading) {
+            Ok(drawn) => scene::view(reading, &drawn),
+            Err(reason) => error(reason),
+        }
+    }
+
     /// Applies one request to the document as `source` holds it: the frame's `EditOutcome`. `confirmed` answers an
     /// earlier `confirm`, and a request's `params` an earlier `ask`; nothing of an earlier request is remembered.
     pub fn edit(&mut self, handle: &str, source: &Json, request: &Json, options: &Json, confirmed: bool) -> Json {
@@ -318,6 +331,7 @@ impl Host {
 }
 
 mod edits;
+mod scene;
 
 /// A finding's severity in the frame's four words.
 fn severity_word(severity: &str) -> &'static str {

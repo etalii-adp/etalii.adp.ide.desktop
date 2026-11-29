@@ -13,5 +13,6 @@ workspace = true
 [dependencies]
 adp-diagram = { path = "../adp-diagram" }
 adp-disl = { path = "../adp-disl" }
+adp-layout = { path = "../adp-layout" }
 adp-scene = { path = "../adp-scene" }
 serde_json = { version = "1", features = ["preserve_order"] }
