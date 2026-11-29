@@ -314,6 +314,30 @@ impl Host {
         }
     }
 
+    /// One call by its name, with its arguments in order, as a transport hands it over: `load` (the files),
+    /// `findings`, `toolbox` (the tool, the source), `fields` (and the selection), `actions`, `view` (and the
+    /// options), `edit` (the tool, the source, the request, the options, whether it is confirmed).
+    pub fn call(&mut self, method: &str, arguments: &Json) -> Json {
+        let argument = |index: usize| &arguments[index];
+        let tool = argument(0).as_str().unwrap_or_default().to_owned();
+        match method {
+            "load" => self.load(argument(0)),
+            "findings" => self.findings(&tool, argument(1)),
+            "toolbox" => self.toolbox(&tool, argument(1)),
+            "fields" => self.fields(&tool, argument(1), argument(2)),
+            "actions" => self.actions(&tool, argument(1), argument(2), argument(3)),
+            "view" => self.view(&tool, argument(1), argument(2)),
+            "edit" => self.edit(
+                &tool,
+                argument(1),
+                argument(2),
+                argument(3),
+                argument(4).as_bool().unwrap_or(false),
+            ),
+            other => error(format!("There is no call named '{other}'.")),
+        }
+    }
+
     /// Applies one request to the document as `source` holds it: the frame's `EditOutcome`. `confirmed` answers an
     /// earlier `confirm`, and a request's `params` an earlier `ask`; nothing of an earlier request is remembered.
     pub fn edit(&mut self, handle: &str, source: &Json, request: &Json, options: &Json, confirmed: bool) -> Json {

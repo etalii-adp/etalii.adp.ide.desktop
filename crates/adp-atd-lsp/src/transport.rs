@@ -129,6 +129,29 @@ mod wasm {
         }
     }
 
+    /// Described tools for a JavaScript host that draws (etalii.adp spec 095, `contracts/described-tool.md`): a
+    /// call by its name with its arguments as a JSON array, answered as JSON text. Synchronous, and with nothing
+    /// for the caller to keep: a tool is loaded once for the same files, a document read once for the same text.
+    #[wasm_bindgen]
+    #[derive(Default)]
+    pub struct WasmTools {
+        host: adp_atd_host::Host,
+    }
+
+    #[wasm_bindgen]
+    impl WasmTools {
+        #[wasm_bindgen(constructor)]
+        pub fn new() -> WasmTools {
+            WasmTools::default()
+        }
+
+        /// `method` of `adp_atd_host::Host::call`, with `arguments` a JSON array.
+        pub fn call(&mut self, method: &str, arguments: &str) -> String {
+            let arguments: Json = serde_json::from_str(arguments).unwrap_or(Json::Null);
+            self.host.call(method, &arguments).to_string()
+        }
+    }
+
     impl Default for WasmServer {
         fn default() -> Self {
             WasmServer::new()

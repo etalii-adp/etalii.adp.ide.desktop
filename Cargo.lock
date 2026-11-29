@@ -239,6 +239,7 @@ version = "1.0.0"
 dependencies = [
  "adp-atd-check",
  "adp-atd-format",
+ "adp-atd-host",
  "adp-atd-runtime",
  "adp-atd-syntax",
  "adp-atd-validate",

@@ -19,6 +19,8 @@ path = "src/bin/atd-lsp.rs"
 
 [dependencies]
 adp-atd-check = { path = "../adp-atd-check" }
+# The described tools a host that draws asks for, exported from the WebAssembly beside the server (spec 095).
+adp-atd-host = { path = "../adp-atd-host" }
 adp-atd-format = { path = "../adp-atd-format" }
 adp-atd-syntax = { path = "../adp-atd-syntax" }
 adp-atd-runtime = { path = "../adp-atd-runtime" }
