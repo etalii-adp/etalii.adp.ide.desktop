@@ -204,7 +204,8 @@ impl Host {
             Some(findings) => {
                 for finding in findings {
                     let mut one = Map::new();
-                    one.insert("rule".into(), json!(finding.constraint_id));
+                    // The rule's own code where it states one, as every host names the rule.
+                    one.insert("rule".into(), json!(finding.code));
                     one.insert("severity".into(), json!(severity_word(&finding.severity)));
                     one.insert("message".into(), json!(finding.message));
                     one.insert("line".into(), json!(finding.line.map_or(0, |l| (l - 1).max(0))));

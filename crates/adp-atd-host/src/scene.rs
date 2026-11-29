@@ -540,7 +540,9 @@ pub(crate) fn view(reading: &Reading, drawn: &Drawn) -> Json {
         }
         node.insert("movable".into(), json!({ "x": draggable, "y": draggable }));
         node.insert("resizable".into(), json!({ "x": entry.resizes, "y": entry.resizes }));
-        node.insert("connectable".into(), json!(connects));
+        // A line may be drawn out of a node some relation may leave.
+        let leaves = connects && !reading.session.relation_types_between(documents, id, None).is_empty();
+        node.insert("connectable".into(), json!(leaves));
         if !entry.anchors.is_empty() {
             let anchors: Vec<Json> = entry
                 .anchors

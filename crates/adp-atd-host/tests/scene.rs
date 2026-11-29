@@ -91,7 +91,11 @@ fn the_scene_has_every_variable_and_loop_as_a_node_with_its_box_shape_and_label(
     // Six variables, and every loop identifier.
     let nodes = scene["nodes"].as_array().unwrap();
     assert_eq!(nodes.iter().filter(|n| n["type"] == "Variable").count(), 6);
-    assert!(nodes.iter().any(|n| n["id"] == "loop:R1"), "the loops are drawn");
+    let a_loop = nodes
+        .iter()
+        .find(|n| n["id"] == "loop:R1")
+        .expect("the loops are drawn");
+    assert_eq!(a_loop["connectable"], false, "no relation leaves a loop");
     assert!(scene["bounds"]["width"].as_f64().is_some_and(|w| w > 100.0));
 }
 
