@@ -19,6 +19,9 @@ binding cld family lines {
   label "Causal loop diagram"
   claims { extensions: [".cld"], origins: ["systems/causal-loop-diagram"] }
   text { newline: crlf, finalNewline: true }
+  /// A layout block the registration does not have yet is written with CRLF, as the standalone tool wrote it on every
+  /// platform.
+  registration { newline: crlf }
   comment: "^\\s*#"
   unmatched: report
 

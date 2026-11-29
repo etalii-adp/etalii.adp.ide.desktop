@@ -559,9 +559,29 @@ pub fn replay_observed(case: &Case, observe: &mut dyn FnMut(&Observed)) -> Resul
     let tools = adp_diagram_dotnet_dependency_graph::register(tools);
     let tools = adp_diagram_agent_activity::register(tools);
     let tools = adp_diagram_rdf::register(tools);
-    let mut tools = adp_diagram_c4::register(tools);
+    let tools = adp_diagram_c4::register(tools);
+    replay_prepared(case, tools, &ids, project, &document, observe)
+}
+
+/// A diagram's script replayed with `tools`, the tool types of a host of the caller's, in place of the ones this
+/// runner builds: a host that opens a tool type with another tool than its original, such as the one run from its
+/// tool description (etalii.adp spec 094), is held to the same goldens.
+pub fn replay_with(case: &Case, tools: DiagramTools, observe: &mut dyn FnMut(&Observed)) -> Result<Verdict, String> {
+    let (project, document) = prepare(case)?;
+    let ids = Rc::new(RecordedIds::with_minting(case.recorded.generated.clone(), case.minted));
+    replay_prepared(case, tools, &ids, project, &document, observe)
+}
+
+fn replay_prepared(
+    case: &Case,
+    mut tools: DiagramTools,
+    ids: &Rc<RecordedIds>,
+    project: tempfile::TempDir,
+    document: &Path,
+    observe: &mut dyn FnMut(&Observed),
+) -> Result<Verdict, String> {
     let mut workspace = DiagramWorkspace::new(project.path());
-    let (_, mut session) = match workspace.open(&mut tools, &document) {
+    let (_, mut session) = match workspace.open(&mut tools, document) {
         Ok(opened) => opened,
         Err(reason) => return Ok(Verdict::CannotOpen(reason)),
     };
@@ -573,7 +593,7 @@ pub fn replay_observed(case: &Case, observe: &mut dyn FnMut(&Observed)) -> Resul
     let mut replay = Replay {
         workspace,
         session,
-        ids: &ids,
+        ids,
         selection: None,
     };
     observe(&Observed {

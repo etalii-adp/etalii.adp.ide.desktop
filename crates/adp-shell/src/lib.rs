@@ -88,3 +88,9 @@ pub fn runtime_host() -> adp_atd_runtime::RuntimeHost {
         ..adp_atd_runtime::RuntimeHost::default()
     }
 }
+
+/// The diagram tool types the window opens diagrams with, from the vendored catalogue at `vendor`, those `settings`
+/// name switched to the tool run from their tool description (etalii.adp spec 094).
+pub fn diagram_tools(vendor: &std::path::Path, settings: &adp_core::state::Settings) -> adp_diagram::DiagramTools {
+    canvas::DiagramHost::with_settings(vendor, settings).tools
+}
