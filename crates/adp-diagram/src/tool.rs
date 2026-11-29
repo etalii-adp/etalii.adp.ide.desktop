@@ -5,7 +5,7 @@
 //! `BundledBinding`) and loaded them once per module; the desktop host loads them from the vendored files the
 //! catalogue names, once per tool type, through [`DiagramTools`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::rc::Rc;
@@ -156,7 +156,16 @@ pub struct DiagramTools {
     plugins: Box<dyn Fn(&str) -> DislPluginFunctions>,
     modules: HashMap<String, Rc<dyn DiagramModule>>,
     loaded: HashMap<String, Result<Rc<DiagramTool>, String>>,
+    /// What builds the described tool of an origin: the tool type run from its tool description (etalii.adp spec 094).
+    described: HashMap<String, DescribedLoader>,
+    /// The origins whose documents open with their described tool.
+    switched: HashSet<String>,
+    /// The described tool of each origin asked for, built once, or why it could not be.
+    loaded_described: HashMap<String, Result<Rc<DiagramTool>, String>>,
 }
+
+/// What builds a tool type's described tool, or says why it cannot be built.
+type DescribedLoader = Box<dyn Fn() -> Result<Rc<DiagramTool>, String>>;
 
 impl DiagramTools {
     /// The tool types of `catalogue`, whose plugin functions `plugins` gives by origin.
@@ -166,7 +175,65 @@ impl DiagramTools {
             plugins: Box::new(plugins),
             modules: HashMap::new(),
             loaded: HashMap::new(),
+            described: HashMap::new(),
+            switched: HashSet::new(),
+            loaded_described: HashMap::new(),
         }
+    }
+
+    /// These tool types with a described tool for `origin` beside its original: the tool type run from its tool
+    /// description, which `loader` builds the first time a document asks for it. The original stays what `get` gives
+    /// until the origin is switched ([`DiagramTools::switch`]).
+    pub fn with_described(
+        mut self,
+        origin: &str,
+        loader: impl Fn() -> Result<Rc<DiagramTool>, String> + 'static,
+    ) -> Self {
+        self.described.insert(origin.to_owned(), Box::new(loader));
+        self
+    }
+
+    /// Whether `origin` has a described tool beside its original.
+    pub fn has_described(&self, origin: &str) -> bool {
+        self.described.contains_key(origin)
+    }
+
+    /// Opens the documents of `origin` with its described tool from now on (`on`), or with its original again. A
+    /// document already open keeps the tool it was opened with; an origin without a described tool is not switched.
+    pub fn switch(&mut self, origin: &str, on: bool) {
+        if on && self.described.contains_key(origin) {
+            self.switched.insert(origin.to_owned());
+        } else {
+            self.switched.remove(origin);
+        }
+    }
+
+    /// Whether the documents of `origin` open with its described tool.
+    pub fn is_switched(&self, origin: &str) -> bool {
+        self.switched.contains(origin)
+    }
+
+    /// The origins whose documents open with their described tool, in order.
+    pub fn switched(&self) -> Vec<String> {
+        let mut origins: Vec<String> = self.switched.iter().cloned().collect();
+        origins.sort();
+        origins
+    }
+
+    /// Whether `tool` is a described tool: one a loader built, not a tool type's original.
+    pub fn is_described(&self, tool: &Rc<DiagramTool>) -> bool {
+        self.loaded_described
+            .values()
+            .any(|built| built.as_ref().is_ok_and(|described| Rc::ptr_eq(described, tool)))
+    }
+
+    /// Why the documents of `origin`, switched to its described tool, open with its original all the same: the
+    /// described tool could not be built. None when they open as asked.
+    pub fn fell_back(&self, origin: &str) -> Option<&str> {
+        if !self.switched.contains(origin) {
+            return None;
+        }
+        self.loaded_described.get(origin)?.as_ref().err().map(String::as_str)
     }
 
     /// These tool types with `module` added to the tool type of `origin`: its plugin functions take the place of
@@ -183,6 +250,16 @@ impl DiagramTools {
 
     /// The tool type of `origin`, loaded, or why it cannot open anything.
     pub fn get(&mut self, origin: &str) -> Result<Rc<DiagramTool>, String> {
+        // An origin switched to its described tool gives that, built once; one that cannot be built gives the
+        // original, and `fell_back` says why.
+        if self.switched.contains(origin)
+            && let Some(loader) = self.described.get(origin)
+        {
+            let built = self.loaded_described.entry(origin.to_owned()).or_insert_with(loader);
+            if let Ok(described) = built {
+                return Ok(Rc::clone(described));
+            }
+        }
         if !self.loaded.contains_key(origin) {
             let loaded = match self.catalogue.by_origin(origin) {
                 None => Err(format!("No tool type '{origin}' is known.")),

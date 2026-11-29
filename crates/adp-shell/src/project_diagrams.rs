@@ -25,6 +25,14 @@ impl ProjectDiagrams {
         }
     }
 
+    /// The program's own vendored catalogue, with the tool types a person chose to run from their description
+    /// switched to it, as the canvas opens them.
+    pub fn with_settings(settings: &adp_core::state::Settings) -> Self {
+        ProjectDiagrams {
+            tools: RefCell::new(DiagramHost::with_settings(&vendor_folder(), settings).tools),
+        }
+    }
+
     /// [`ProjectDiagrams::with_vendor`] of the program's own vendored catalogue.
     pub fn new() -> Self {
         ProjectDiagrams::with_vendor(&vendor_folder())

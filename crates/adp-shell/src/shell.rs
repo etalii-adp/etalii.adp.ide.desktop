@@ -224,6 +224,17 @@ enum Pending {
 /// Why an export cannot run for a document with no file yet: its page is written beside the file.
 const UNFILED: &str = "Save the diagram first: its page is written beside its file.";
 
+/// What a person chose, from the state folder; a window without one has the settings of a first start.
+fn settings_of(state: &Option<StateFolder>) -> adp_core::state::Settings {
+    state.as_ref().map(StateFolder::load_settings).unwrap_or_default()
+}
+
+/// The diagram tool types of the program's catalogue, those a person chose to run from their description switched
+/// to it (etalii.adp spec 094).
+fn diagram_host(state: &Option<StateFolder>) -> DiagramHost {
+    DiagramHost::with_settings(&crate::canvas::vendor_folder(), &settings_of(state))
+}
+
 /// The window's state.
 pub struct Shell {
     workspace: Workspace,
@@ -339,8 +350,7 @@ impl Shell {
     }
 
     fn host(&mut self) -> &mut DiagramHost {
-        self.diagrams
-            .get_or_insert_with(|| DiagramHost::with_vendor(&crate::canvas::vendor_folder()))
+        self.diagrams.get_or_insert_with(|| diagram_host(&self.state))
     }
 
     /// Opens a file in a tab, or focuses the tab it already has: a diagram that a usable tool type claims, by its
@@ -376,7 +386,9 @@ impl Shell {
             match TableTab::open_with(
                 path,
                 root,
-                std::rc::Rc::new(crate::project_diagrams::ProjectDiagrams::new()),
+                std::rc::Rc::new(crate::project_diagrams::ProjectDiagrams::with_settings(&settings_of(
+                    &self.state,
+                ))),
             ) {
                 Ok(tab) => {
                     self.notice = Some(format!("Opened {} as {}", tab.name(), adp_designer_knowledge::ORIGIN));
@@ -872,7 +884,7 @@ impl Shell {
     /// Starts the explorer's entry that adds a relation to the knowledge file at `path` (the standalone host's
     /// `KnowledgeContextActionProvider`): its first question is the table to relate to.
     fn start_relate(&mut self, root: &Path, path: &Path) {
-        let diagrams = crate::project_diagrams::ProjectDiagrams::new();
+        let diagrams = crate::project_diagrams::ProjectDiagrams::with_settings(&settings_of(&self.state));
         match adp_designer_knowledge::context_actions::execute(root, path, Some(&diagrams)) {
             Ok(prompt) => {
                 self.pending = Some(Pending::Relate {
@@ -904,7 +916,7 @@ impl Shell {
         else {
             return Ok(());
         };
-        let diagrams = crate::project_diagrams::ProjectDiagrams::new();
+        let diagrams = crate::project_diagrams::ProjectDiagrams::with_settings(&settings_of(&self.state));
         let checked = if value == context_actions::TWO_WAY {
             context_actions::validate(root, &action_id, &text, Some(&diagrams))
         } else if value.is_empty() {
@@ -1797,7 +1809,7 @@ impl Shell {
         if let Some(Tab::Diagram(tab)) = self.tabs.get_mut(self.active) {
             let workspace = self
                 .diagrams
-                .get_or_insert_with(|| DiagramHost::with_vendor(&crate::canvas::vendor_folder()))
+                .get_or_insert_with(|| diagram_host(&self.state))
                 .workspace(&tab.root);
             egui::CentralPanel::default()
                 .frame(Frame::NONE.fill(palette.editor_background))
@@ -2009,7 +2021,7 @@ impl Shell {
         let sizes = theme.sizes;
         let workspace = self
             .diagrams
-            .get_or_insert_with(|| DiagramHost::with_vendor(&crate::canvas::vendor_folder()))
+            .get_or_insert_with(|| diagram_host(&self.state))
             .workspace(&tab.root);
         let side_pane = &mut self.side_pane;
         egui::Panel::right("diagram-panes")

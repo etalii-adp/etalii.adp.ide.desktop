@@ -9,8 +9,8 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 /// The folder the desktop host keeps its state in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +53,21 @@ impl StateFolder {
         self.root.join("layout.json")
     }
 
+    /// The settings a person chose: `settings.json`.
+    pub fn settings(&self) -> PathBuf {
+        self.root.join("settings.json")
+    }
+
+    /// The settings a person chose; a file that is absent or cannot be read gives the settings of a first start.
+    pub fn load_settings(&self) -> Settings {
+        self.load(&self.settings()).ok().flatten().unwrap_or_default()
+    }
+
+    /// Writes the settings a person chose.
+    pub fn save_settings(&self, settings: &Settings) -> io::Result<()> {
+        self.save(&self.settings(), settings)
+    }
+
     /// Reads a JSON file of the state folder; a missing file reads as `None`.
     pub fn load<T: DeserializeOwned>(&self, path: &Path) -> io::Result<Option<T>> {
         match fs::read(path) {
@@ -86,6 +101,32 @@ impl StateFolder {
     }
 }
 
+/// What a person chose for the program as a whole, kept between runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// The origins of the tool types whose documents open with the tool run from its tool description, not with the
+    /// tool type's original (etalii.adp spec 094), in order.
+    #[serde(rename = "runFromDescription", skip_serializing_if = "Vec::is_empty")]
+    pub run_from_description: Vec<String>,
+}
+
+impl Settings {
+    /// Whether the documents of `origin` open with the tool run from its description.
+    pub fn runs_from_description(&self, origin: &str) -> bool {
+        self.run_from_description.iter().any(|o| o == origin)
+    }
+
+    /// Sets whether the documents of `origin` open with the tool run from its description.
+    pub fn run_from_description(&mut self, origin: &str, on: bool) {
+        self.run_from_description.retain(|o| o != origin);
+        if on {
+            self.run_from_description.push(origin.to_owned());
+            self.run_from_description.sort();
+        }
+    }
+}
+
 #[cfg(all(feature = "platform-state", target_os = "windows"))]
 fn platform_folder(data: &Path) -> PathBuf {
     data.join("EtAlii").join("ADP Desktop")
@@ -99,4 +140,49 @@ fn platform_folder(data: &Path) -> PathBuf {
 #[cfg(all(feature = "platform-state", not(any(target_os = "windows", target_os = "macos"))))]
 fn platform_folder(data: &Path) -> PathBuf {
     data.join("etalii-adp-desktop")
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    #[test]
+    fn the_origins_run_from_their_description_are_kept_between_runs() {
+        let folder = tempfile::tempdir().unwrap();
+        let state = StateFolder::at(folder.path());
+        assert_eq!(state.load_settings(), Settings::default(), "absent reads as none");
+
+        let mut settings = Settings::default();
+        settings.run_from_description("systems/causal-loop-diagram", true);
+        settings.run_from_description("generic/timeline", true);
+        settings.run_from_description("systems/causal-loop-diagram", true);
+        state.save_settings(&settings).unwrap();
+
+        let read = state.load_settings();
+        assert_eq!(
+            read.run_from_description,
+            ["generic/timeline", "systems/causal-loop-diagram"]
+        );
+        assert!(read.runs_from_description("generic/timeline") && !read.runs_from_description("generic/mindmap"));
+        assert_eq!(
+            fs::read_to_string(state.settings()).unwrap(),
+            "{\n  \"runFromDescription\": [\n    \"generic/timeline\",\n    \"systems/causal-loop-diagram\"\n  ]\n}\n"
+        );
+
+        settings.run_from_description("generic/timeline", false);
+        settings.run_from_description("systems/causal-loop-diagram", false);
+        state.save_settings(&settings).unwrap();
+        assert_eq!(fs::read_to_string(state.settings()).unwrap(), "{}\n");
+    }
+
+    #[test]
+    fn settings_that_cannot_be_read_are_those_of_a_first_start() {
+        let folder = tempfile::tempdir().unwrap();
+        let state = StateFolder::at(folder.path());
+        fs::write(state.settings(), "{ not json").unwrap();
+        assert_eq!(state.load_settings(), Settings::default());
+        // A setting of a later version is passed over.
+        fs::write(state.settings(), r#"{ "later": 1, "runFromDescription": ["a/b"] }"#).unwrap();
+        assert_eq!(state.load_settings().run_from_description, ["a/b"]);
+    }
 }
