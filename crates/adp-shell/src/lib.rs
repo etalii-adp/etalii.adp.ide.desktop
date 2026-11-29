@@ -43,31 +43,33 @@ pub mod theme;
 /// reader and writer as `reader.azurePipelinesYaml`, and the .NET dependency graph module's solution reader as
 /// `reader.msbuildSolution` with its `analysis.msbuildImports` (T132).
 pub fn capabilities() -> adp_atd_runtime::Capabilities {
-    adp_diagram_rdf::capabilities::contribute(adp_atd_runtime::Capabilities::desktop())
-        .with_reader(
-            "reader.helmChart",
-            std::rc::Rc::new(adp_diagram_helm_chart::plugin::HelmChartFolderPlugin),
-        )
-        .with_reader(
-            "reader.sparql",
-            std::rc::Rc::new(adp_diagram_sparql::plugin::SparqlQueryPlugin),
-        )
-        .with_reader(
-            "reader.ansibleProject",
-            std::rc::Rc::new(adp_diagram_ansible_structure::plugin::AnsibleFolderPlugin::handed()),
-        )
-        .with_reader(
-            adp_diagram_azure_devops_pipeline::plugin::CAPABILITY,
-            std::rc::Rc::new(adp_diagram_azure_devops_pipeline::plugin::PipelineYamlPlugin),
-        )
-        .with_reader(
-            adp_diagram_dotnet_dependency_graph::plugin::READER,
-            std::rc::Rc::new(adp_diagram_dotnet_dependency_graph::plugin::SolutionPlugin),
-        )
-        .with_analysis(
-            adp_diagram_dotnet_dependency_graph::plugin::IMPORTS,
-            std::rc::Rc::new(MsbuildImports),
-        )
+    adp_editor_checks::contribute(adp_diagram_rdf::capabilities::contribute(
+        adp_atd_runtime::Capabilities::desktop(),
+    ))
+    .with_reader(
+        "reader.helmChart",
+        std::rc::Rc::new(adp_diagram_helm_chart::plugin::HelmChartFolderPlugin),
+    )
+    .with_reader(
+        "reader.sparql",
+        std::rc::Rc::new(adp_diagram_sparql::plugin::SparqlQueryPlugin),
+    )
+    .with_reader(
+        "reader.ansibleProject",
+        std::rc::Rc::new(adp_diagram_ansible_structure::plugin::AnsibleFolderPlugin::handed()),
+    )
+    .with_reader(
+        adp_diagram_azure_devops_pipeline::plugin::CAPABILITY,
+        std::rc::Rc::new(adp_diagram_azure_devops_pipeline::plugin::PipelineYamlPlugin),
+    )
+    .with_reader(
+        adp_diagram_dotnet_dependency_graph::plugin::READER,
+        std::rc::Rc::new(adp_diagram_dotnet_dependency_graph::plugin::SolutionPlugin),
+    )
+    .with_analysis(
+        adp_diagram_dotnet_dependency_graph::plugin::IMPORTS,
+        std::rc::Rc::new(MsbuildImports),
+    )
 }
 
 /// `analysis.msbuildImports`, the .NET dependency graph module's project reader.
