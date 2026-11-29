@@ -1387,7 +1387,15 @@ impl Shell {
 
     /// The exports of the active diagram's module, when a diagram is active.
     fn active_exports(&self) -> Vec<Export> {
-        self.active_document(|document| document.tool().module.as_ref().map(|m| m.exports()).unwrap_or_default())
+        // An export reads the document from outside its tool, so it is the one of the module registered for the
+        // document's tool type, whichever tool has the document open (etalii.adp spec 094, FR-010).
+        let Some(origin) = self.active_document(|document| document.tool().origin.clone()) else {
+            return Vec::new();
+        };
+        self.diagrams
+            .as_ref()
+            .and_then(|host| host.tools.module(&origin))
+            .map(|module| module.exports())
             .unwrap_or_default()
     }
 
@@ -3663,5 +3671,35 @@ mod tests {
             Some("Opened on-call.adp as systems/causal-loop-diagram"),
             "said once"
         );
+    }
+
+    /// The flow page export reads a causal loop diagram from outside its tool: it is offered, and writes the same
+    /// page, whichever tool has the diagram open (etalii.adp spec 094, FR-010).
+    #[test]
+    fn the_flow_page_export_gives_the_same_page_with_either_tool() {
+        const ORIGIN: &str = adp_diagram_causal_loop::ORIGIN;
+        let page = |described: bool| {
+            let folder = causal_loops();
+            let mut shell = Shell {
+                open_page: opens_nothing,
+                ..Shell::default()
+            };
+            shell.open_path(folder.path());
+            if described {
+                shell.ribbon_command(Command::RunFromDescription {
+                    origin: ORIGIN.to_owned(),
+                    on: true,
+                });
+            }
+            shell.handle(Request::Open("reference.adp".into()));
+            assert_eq!(shell.tabs[shell.active].diagram().unwrap().described, described);
+            let button = export_button(&mut shell);
+            assert_eq!(button.unavailable, None, "the export is offered");
+            shell.ribbon_command(Command::Export(button.id));
+            let pages = pages(folder.path());
+            assert_eq!(pages.len(), 1, "{:?}", shell.notice);
+            std::fs::read(folder.path().join(&pages[0])).unwrap()
+        };
+        assert!(page(true) == page(false), "the pages differ");
     }
 }

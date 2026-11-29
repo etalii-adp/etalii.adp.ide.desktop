@@ -59,6 +59,11 @@ impl Harness {
     }
 
     fn open_from(source: &Path, files: &[&str], open: &str, body: &str) -> Harness {
+        Harness::open_with(DiagramHost::with_vendor(&vendor()), source, files, open, body)
+    }
+
+    /// [`Harness::open_from`] with the tool types of `host`.
+    fn open_with(mut host: DiagramHost, source: &Path, files: &[&str], open: &str, body: &str) -> Harness {
         let folder = tempfile::tempdir().unwrap();
         for name in files {
             // A solution's or a folder subject's files sit in folders of their own.
@@ -68,7 +73,6 @@ impl Harness {
             fs::copy(source.join(name), folder.path().join(name)).unwrap();
         }
         let root = folder.path().to_path_buf();
-        let mut host = DiagramHost::with_vendor(&vendor());
         assert!(host.claims(&root.join(open)), "a usable tool type claims {open}");
         let tab = host.open(&root.join(open), &root).unwrap();
         let ctx = egui::Context::default();

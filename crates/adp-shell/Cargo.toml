@@ -128,5 +128,7 @@ png = "0.18"
 # The table benchmark counts the bytes held with an instrumented system allocator.
 stats_alloc = "0.1"
 tempfile = "3"
+# The parity scripts replayed with the tool run from its description (etalii.adp spec 094).
+adp-parity = { path = "../adp-parity" }
 # The recording painter's drawings are checked against ATD's schema (spec 035, T051).
 jsonschema = { version = "0.59", default-features = false }

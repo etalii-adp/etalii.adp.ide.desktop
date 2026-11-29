@@ -751,6 +751,16 @@ fn tool(member: &Json) -> Json {
     if let Some(title) = member.get("title") {
         lowered.insert("label".into(), title.clone());
     }
+    // What the tool's comment says of it is what its toolbox entry says (DISL's `doc`): a paragraph's lines are one
+    // run of text, as Markdown reads them, and a blank line parts two paragraphs.
+    if let Some(doc) = member.get("doc").and_then(Json::as_str) {
+        let paragraphs: Vec<String> = doc
+            .split("\n\n")
+            .map(|p| p.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|p| !p.is_empty())
+            .collect();
+        lowered.insert("doc".into(), json!(paragraphs.join("\n\n")));
+    }
     if let Some(Json::Object(visible)) = own.get("visible")
         && let Some(cel) = visible.get("cel")
     {

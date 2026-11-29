@@ -276,7 +276,25 @@ impl Lowerer<'_> {
             "param_ref" => json!({"param": self.first_token_text(node)[1..], "span": span}),
             "settings_map" => json!({"settings": self.map_entries(node), "span": span}),
             "value_list" => {
-                let items: Vec<Json> = self.find_all(node, "value").iter().map(|v| self.value(v)).collect();
+                // An item that is an expression, a reference, a map or a list stands in the tree as itself, not
+                // under a `value` node.
+                let items: Vec<Json> = self
+                    .child_nodes(node)
+                    .into_iter()
+                    .filter(|n| {
+                        matches!(
+                            n.kind(),
+                            "value"
+                                | "cel_value"
+                                | "attribute_ref"
+                                | "token_ref"
+                                | "param_ref"
+                                | "settings_map"
+                                | "value_list"
+                        )
+                    })
+                    .map(|v| self.value(v))
+                    .collect();
                 json!({"list": items, "span": span})
             }
             "word_literal" => {
