@@ -227,7 +227,8 @@ impl Family {
         match binding.and_then(|b| b.style.as_deref()) {
             Some("single") if !multiline => return scalars::single_quoted(&value),
             Some("double") => return scalars::double_quoted(&value),
-            Some("literal") if multiline => return self.literal(&value, key_indent),
+            // A literal block holds any text that is not empty, one line or several (FBL section 6.3).
+            Some("literal") if !value.is_empty() => return self.literal(&value, key_indent),
             Some("plain")
                 if scalars::is_plain_writable(&value, time_typed)
                     || (self.is_text_read(binding) && scalars::is_plain_syntax(&value)) =>
@@ -1203,11 +1204,20 @@ impl Family {
         }
         let rule = self.rule(read_element.rule);
         let flow = self.in_flow(entry);
-        let span = if flow {
+        let mut span = if flow {
             self.flow_removal_span(entry)
         } else {
             self.entries[entry].line_span.unwrap_or(self.entries[entry].own)
         };
+        // FBL 0.28: with `remove.leadingComments: keep` the comment lines above the entry stay; it goes from its own
+        // first line on.
+        if !flow
+            && rule.remove.as_ref().is_some_and(|r| r.keep_leading_comments)
+            && self.entries[entry].line_span.is_some()
+        {
+            let own = self.text.lines()[self.text.line_index_at(self.entries[entry].own.start)].start;
+            span = Span::new(own.max(span.start), span.end);
+        }
         if let Some(remove) = rule.remove.as_ref().filter(|r| r.remove_container_when_empty) {
             // The container alone, or with remove-empty-levels every level of its selector that a key names,
             // counted from the container up to the first level a * or a capture names.

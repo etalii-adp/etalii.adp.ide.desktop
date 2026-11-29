@@ -794,6 +794,7 @@ fn read_rule(json: &Json, relation: bool) -> Rule {
         let container = s(rem, "container");
         RemoveSettings {
             cascade: strings(rem, "cascade"),
+            keep_leading_comments: s(rem, "leadingComments").as_deref() == Some("keep"),
             remove_container_when_empty: matches!(
                 container.as_deref(),
                 Some("remove-when-empty" | "remove-empty-levels")
