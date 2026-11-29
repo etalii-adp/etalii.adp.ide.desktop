@@ -1,0 +1,18 @@
+[package]
+name = "adp-atd-host"
+description = "A described tool for a host that draws: a document's findings, toolbox, rows, actions, scene and edits as JSON (spec 095, contracts/described-tool.md)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+adp-atd-check = { path = "../adp-atd-check" }
+adp-atd-runtime = { path = "../adp-atd-runtime" }
+adp-context = { path = "../adp-context" }
+adp-diagram = { path = "../adp-diagram" }
+serde_json = { version = "1", features = ["preserve_order"] }

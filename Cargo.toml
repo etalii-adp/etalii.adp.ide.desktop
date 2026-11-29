@@ -33,6 +33,7 @@ members = [
     "crates/adp-atd-script",
     "crates/adp-atd-runtime",
     "crates/adp-atd-validate",
+    "crates/adp-atd-host",
     "crates/adp-atd-lsp",
     "crates/adp-atd-cli",
     "modules/designers/hierarchical-requirement",
