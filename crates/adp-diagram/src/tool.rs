@@ -189,8 +189,15 @@ impl DiagramTools {
         origin: &str,
         loader: impl Fn() -> Result<Rc<DiagramTool>, String> + 'static,
     ) -> Self {
-        self.described.insert(origin.to_owned(), Box::new(loader));
+        self.describe(origin, loader);
         self
+    }
+
+    /// Sets what builds the described tool of `origin`, in place of what built it before; a described tool already
+    /// built is forgotten, and the documents open with it keep it.
+    pub fn describe(&mut self, origin: &str, loader: impl Fn() -> Result<Rc<DiagramTool>, String> + 'static) {
+        self.described.insert(origin.to_owned(), Box::new(loader));
+        self.loaded_described.remove(origin);
     }
 
     /// Whether `origin` has a described tool beside its original.

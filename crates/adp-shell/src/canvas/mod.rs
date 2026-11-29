@@ -240,7 +240,13 @@ impl DiagramHost {
         // Opening checks the diagram's links (FBL section 17.4); a check that cannot be written leaves the diagram
         // open as it is, and its links are shown as they resolve.
         workspace.check_links(&mut self.tools, &opened.body_path).ok();
-        DiagramTab::new(root, path, opened, session)
+        let described = workspace
+            .documents()
+            .get(&opened.body_path)
+            .is_some_and(|document| self.tools.is_described(document.tool()));
+        let mut tab = DiagramTab::new(root, path, opened, session)?;
+        tab.described = described;
+        Ok(tab)
     }
 
     /// Reconciles a file changed on disk with every project's open diagrams; the bodies whose documents changed.
@@ -601,6 +607,9 @@ pub struct DiagramTab {
     pub path: PathBuf,
     pub opened: OpenedDiagram,
     pub session: DiagramSession,
+    /// Whether the diagram was opened with its tool type's described tool, the one run from its tool description,
+    /// and not with the original (etalii.adp spec 094); it keeps the tool it was opened with.
+    pub described: bool,
     definition: Result<DiagramDefinition, String>,
     /// The viewpoint a switch of the canvas toggles (the hype cycle graph's Compact), when the specification has one.
     /// Whether the tab draws its own Zoom In, Zoom Out, Fit to View, Undo and Redo; the shell's ribbon has them.
@@ -662,6 +671,7 @@ impl DiagramTab {
             id: egui::Id::unique(("diagram-canvas", opened.body_path.clone())),
             opened,
             session,
+            described: false,
             definition: Err(String::new()),
             toolbar_buttons: true,
             toggle: None,

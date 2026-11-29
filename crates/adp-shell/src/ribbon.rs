@@ -25,6 +25,45 @@ pub enum Command {
     Run(String),
     /// A file the active document's module writes, by the export's id (etalii.adp spec 074).
     Export(String),
+    /// Open a tool type's documents with the tool run from its tool description (`on`), or with its original again
+    /// (etalii.adp spec 094).
+    RunFromDescription {
+        origin: String,
+        on: bool,
+    },
+}
+
+/// The choice between a tool type's original and the tool run from its tool description, for the tool type of the
+/// active diagram when it has both (etalii.adp spec 094).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DescribedChoice {
+    pub origin: String,
+    /// What the tool type is called, as its tab's notice names it.
+    pub name: String,
+    /// Whether the tool type's documents open with the tool run from its description.
+    pub on: bool,
+}
+
+/// What the choice is called on the ribbon.
+pub const RUN_FROM_DESCRIPTION: &str = "Run from description";
+
+impl DescribedChoice {
+    /// What the entry says of itself: what the choice is now, and what choosing it does.
+    pub fn hint(&self) -> String {
+        if self.on {
+            format!(
+                "A {} opens with the tool run from its description. Choose this to open the next one with the \
+                 original tool again.",
+                self.name
+            )
+        } else {
+            format!(
+                "A {} opens with its original tool. Choose this to open the next one with the tool run from its \
+                 description.",
+                self.name
+            )
+        }
+    }
 }
 
 /// One export's button: what it is called and says, and why it cannot run now, or none when it can.
@@ -50,6 +89,8 @@ pub struct Situation {
     pub actions: Vec<ActionGroup>,
     /// A button per export any tool type offers (etalii.adp spec 074, FR-001, FR-002).
     pub exports: Vec<ExportButton>,
+    /// The choice of the active diagram's tool type, when it has a described tool beside its original.
+    pub described: Option<DescribedChoice>,
 }
 
 /// The sentence a View button says with no diagram open (`RibbonViewGroup`).
@@ -113,6 +154,28 @@ impl Ribbon {
                     export.unavailable.as_deref(),
                     Command::Export(export.id.clone()),
                 );
+            }
+            if let Some(choice) = &situation.described {
+                ui.separator();
+                let response =
+                    ui.add(egui::Button::new(RichText::new(RUN_FROM_DESCRIPTION).size(size)).selected(choice.on));
+                a11y::describe(&response, egui::accesskit::Role::Switch, RUN_FROM_DESCRIPTION);
+                let toggled = if choice.on {
+                    egui::accesskit::Toggled::True
+                } else {
+                    egui::accesskit::Toggled::False
+                };
+                response
+                    .ctx
+                    .accesskit_node_builder(response.id, |node| node.set_toggled(toggled));
+                let hint = choice.hint();
+                a11y::describe_state(&response, &hint);
+                if response.on_hover_text(hint).clicked() {
+                    asked = Some(Command::RunFromDescription {
+                        origin: choice.origin.clone(),
+                        on: !choice.on,
+                    });
+                }
             }
             for group in self.shown.iter().filter(|g| !g.actions.is_empty()) {
                 ui.separator();

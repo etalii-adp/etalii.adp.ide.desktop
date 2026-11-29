@@ -224,6 +224,10 @@ enum Pending {
 /// Why an export cannot run for a document with no file yet: its page is written beside the file.
 const UNFILED: &str = "Save the diagram first: its page is written beside its file.";
 
+/// The mark on the tab of a diagram opened with the tool run from its tool description, and what it says.
+pub const DESCRIBED_MARK: &str = "◇";
+pub const DESCRIBED_MARK_HINT: &str = "Run from its description";
+
 /// What a person chose, from the state folder; a window without one has the settings of a first start.
 fn settings_of(state: &Option<StateFolder>) -> adp_core::state::Settings {
     state.as_ref().map(StateFolder::load_settings).unwrap_or_default()
@@ -241,6 +245,8 @@ pub struct Shell {
     events: Receiver<Event>,
     /// The last notice, shown in the status bar.
     notice: Option<String>,
+    /// The origins whose fall-back to the original tool has been said (etalii.adp spec 094).
+    fell_back_said: std::collections::HashSet<String>,
     /// Events drained so far; for tests.
     pub drained: usize,
     highlighter: Option<Highlighter>,
@@ -271,6 +277,7 @@ impl Default for Shell {
             workspace,
             events,
             notice: None,
+            fell_back_said: Default::default(),
             drained: 0,
             highlighter: None,
             state: None,
@@ -298,6 +305,7 @@ impl Shell {
             Err(reason) => {
                 return Self {
                     notice: Some(reason.0),
+                    fell_back_said: Default::default(),
                     state: Some(state),
                     ..Self::default()
                 };
@@ -405,6 +413,17 @@ impl Shell {
                     // The ribbon has the canvas's Zoom In, Zoom Out, Fit to View, Undo and Redo.
                     tab.toolbar_buttons = false;
                     self.notice = Some(format!("Opened {} as {}", tab.name(), tab.opened.origin));
+                    // A tool type chosen to run from its description whose described tool could not be built opens
+                    // with its original: said once, with the reason (etalii.adp spec 094, FR-011).
+                    let origin = tab.opened.origin.clone();
+                    if let Some(reason) = self.host().tools.fell_back(&origin).map(str::to_owned)
+                        && self.fell_back_said.insert(origin)
+                    {
+                        self.notice = Some(format!(
+                            "Opened {} with its original tool, not the one run from its description: {reason}",
+                            tab.name()
+                        ));
+                    }
                     self.tabs.push(Tab::Diagram(Box::new(tab)));
                     self.active = self.tabs.len() - 1;
                     return;
@@ -1420,6 +1439,7 @@ impl Shell {
             selection: None,
             actions: Vec::new(),
             exports: self.export_buttons(),
+            described: None,
         };
         match self.tabs.get(self.active) {
             Some(Tab::Text(open)) => {
@@ -1463,6 +1483,19 @@ impl Shell {
                 situation.save = Some("A diagram's edits are written as they are made.".to_owned());
                 situation.diagram = true;
                 if let Some(host) = self.diagrams.as_mut() {
+                    let origin = &tab.opened.origin;
+                    if host.tools.has_described(origin) {
+                        let name = host
+                            .tools
+                            .catalogue()
+                            .by_origin(origin)
+                            .map_or_else(|| origin.clone(), |tool_type| tool_type.display_name.clone());
+                        situation.described = Some(crate::ribbon::DescribedChoice {
+                            origin: origin.clone(),
+                            name,
+                            on: host.tools.is_switched(origin),
+                        });
+                    }
                     let workspace = host.workspace(&tab.root);
                     let availability = workspace.history().availability();
                     situation.undo = (!availability.can_undo).then(|| "There is nothing to undo.".to_owned());
@@ -1476,6 +1509,33 @@ impl Shell {
             None => {}
         }
         situation
+    }
+
+    /// Opens the documents of `origin` with the tool run from its tool description from the next one opened (`on`),
+    /// or with its original again, and keeps the choice between runs (etalii.adp spec 094). A diagram already open
+    /// keeps the tool it was opened with.
+    fn run_from_description(&mut self, origin: &str, on: bool) {
+        let host = self.diagrams.get_or_insert_with(|| diagram_host(&self.state));
+        host.tools.switch(origin, on);
+        let name = host
+            .tools
+            .catalogue()
+            .by_origin(origin)
+            .map_or_else(|| origin.to_owned(), |tool_type| tool_type.display_name.clone());
+        self.fell_back_said.remove(origin);
+        let mut notice = if on {
+            format!("The next {name} opens with the tool run from its description.")
+        } else {
+            format!("The next {name} opens with its original tool.")
+        };
+        if let Some(state) = &self.state {
+            let mut settings = state.load_settings();
+            settings.run_from_description(origin, on);
+            if let Err(e) = state.save_settings(&settings) {
+                notice = format!("{notice} The choice could not be kept for the next start: {e}");
+            }
+        }
+        self.notice = Some(notice);
     }
 
     /// Carries out what the ribbon was asked.
@@ -1503,6 +1563,7 @@ impl Shell {
                 }
             }
             Command::Export(id) => self.run_export(&id),
+            Command::RunFromDescription { origin, on } => self.run_from_description(&origin, on),
             Command::Run(action_id) => {
                 if let Some(page) = self.tabs.get_mut(self.active).and_then(Tab::hierarchy_mut) {
                     page.run_action(&action_id);
@@ -1720,6 +1781,16 @@ impl Shell {
                                     a11y::tab(&tab, &name, active);
                                     if open.is_modified() {
                                         a11y::describe_state(&tab, "Unsaved changes");
+                                    }
+                                    // A diagram opened with the tool run from its description says so on its tab
+                                    // (etalii.adp spec 094, FR-012); one opened with the original has no mark.
+                                    if open.diagram().is_some_and(|d| d.described) {
+                                        a11y::describe_state(&tab, DESCRIBED_MARK_HINT);
+                                        let mark = ui.add(egui::Label::new(
+                                            RichText::new(DESCRIBED_MARK).color(foreground).weak(),
+                                        ));
+                                        a11y::describe(&mark, Role::Label, DESCRIBED_MARK_HINT);
+                                        mark.on_hover_text(DESCRIBED_MARK_HINT);
                                     }
                                     if tab.clicked() {
                                         self.active = index;
@@ -3430,5 +3501,167 @@ mod tests {
         // Undo is the page's: the file as it was.
         shell.ribbon_command(Command::Undo);
         assert_eq!(std::fs::read(&body).unwrap(), original);
+    }
+
+    /// Two causal loop diagrams of the parity fixtures in a project of their own.
+    fn causal_loops() -> tempfile::TempDir {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../parity/fixtures/systems/causal-loop-diagram");
+        let folder = tempfile::tempdir().unwrap();
+        for (example, name) in [
+            ("reference", "reference.adp"),
+            ("reference", "reference.cld"),
+            ("on-call", "on-call.adp"),
+            ("on-call", "on-call.cld"),
+        ] {
+            std::fs::copy(fixtures.join(example).join(name), folder.path().join(name)).unwrap();
+        }
+        let dependency =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../adp-diagram/tests/fixtures/dependency-graph/example-1");
+        for name in ["services.adp", "services.dgr"] {
+            std::fs::copy(dependency.join(name), folder.path().join(name)).unwrap();
+        }
+        folder
+    }
+
+    /// Every text a frame of the window paints.
+    fn painted(ctx: &egui::Context, shell: &mut Shell) -> Vec<String> {
+        fn texts(shape: &egui::Shape, into: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(text) => into.push(text.galley.text().to_owned()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| texts(s, into)),
+                _ => {}
+            }
+        }
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 800.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| shell.show(ui));
+        output.textures_delta.clear();
+        let mut found = Vec::new();
+        for clipped in &output.shapes {
+            texts(&clipped.shape, &mut found);
+        }
+        found
+    }
+
+    /// The ribbon's entry on a causal loop diagram shows and switches the choice between the original tool and the
+    /// one run from its description; the choice is kept, applies from the next diagram opened, and a diagram opened
+    /// with the described tool has the mark on its tab (etalii.adp spec 094, tasks T008 and T009).
+    #[test]
+    fn a_causal_loop_diagram_is_switched_to_its_described_tool_from_the_ribbon_and_marked_on_its_tab() {
+        const ORIGIN: &str = adp_diagram_causal_loop::ORIGIN;
+        let folder = causal_loops();
+        let state = tempfile::tempdir().unwrap();
+        let mut shell = Shell::with_state(StateFolder::at(state.path()));
+        shell.open_path(folder.path());
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+
+        // A tool type with no described tool has no choice.
+        shell.handle(Request::Open("services.adp".into()));
+        assert_eq!(shell.situation().described, None);
+
+        // A causal loop diagram has, and it starts with the original.
+        shell.handle(Request::Open("reference.adp".into()));
+        let choice = shell.situation().described.expect("the choice");
+        assert_eq!((choice.origin.as_str(), choice.on), (ORIGIN, false));
+        assert!(
+            choice.hint().contains("opens with its original tool"),
+            "{}",
+            choice.hint()
+        );
+        let texts = painted(&ctx, &mut shell);
+        assert!(
+            texts.iter().any(|t| t == crate::ribbon::RUN_FROM_DESCRIPTION),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t == DESCRIBED_MARK), "the original has no mark");
+
+        // Switched: kept in the settings, and said.
+        shell.ribbon_command(Command::RunFromDescription {
+            origin: ORIGIN.to_owned(),
+            on: true,
+        });
+        assert!(
+            StateFolder::at(state.path())
+                .load_settings()
+                .runs_from_description(ORIGIN)
+        );
+        assert!(
+            shell
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.contains("tool run from its description")),
+            "{:?}",
+            shell.notice
+        );
+        let choice = shell.situation().described.expect("the choice");
+        assert!(choice.on && choice.hint().contains("original tool again"));
+        // The diagram that is open keeps the tool it was opened with.
+        assert!(!shell.tabs[shell.active].diagram().unwrap().described);
+        assert!(!painted(&ctx, &mut shell).iter().any(|t| t == DESCRIBED_MARK));
+
+        // The next one opened has the described tool, and the mark with what it says.
+        shell.handle(Request::Open("on-call.adp".into()));
+        assert!(shell.tabs[shell.active].diagram().unwrap().described);
+        let texts = painted(&ctx, &mut shell);
+        assert_eq!(texts.iter().filter(|t| *t == DESCRIBED_MARK).count(), 1, "{texts:?}");
+
+        // The next start opens with it too.
+        let mut again = Shell::with_state(StateFolder::at(state.path()));
+        again.open_path(folder.path());
+        again.handle(Request::Open("reference.adp".into()));
+        assert!(again.tabs[again.active].diagram().unwrap().described);
+        assert!(again.situation().described.is_some_and(|c| c.on));
+
+        // Switched back: the next opening is the original's again, and the settings say nothing.
+        again.ribbon_command(Command::RunFromDescription {
+            origin: ORIGIN.to_owned(),
+            on: false,
+        });
+        assert_eq!(
+            std::fs::read_to_string(StateFolder::at(state.path()).settings()).unwrap(),
+            "{}\n"
+        );
+        again.handle(Request::Open("on-call.adp".into()));
+        assert!(!again.tabs[again.active].diagram().unwrap().described);
+        assert!(again.tabs.iter().any(|t| t.diagram().is_some_and(|d| d.described)));
+    }
+
+    /// A described tool that cannot be built: the diagram opens with the original, and the reason is said once
+    /// (etalii.adp spec 094, task T010).
+    #[test]
+    fn a_described_tool_that_cannot_be_built_opens_the_original_and_says_why_once() {
+        const ORIGIN: &str = adp_diagram_causal_loop::ORIGIN;
+        let folder = causal_loops();
+        let mut shell = Shell::default();
+        shell.open_path(folder.path());
+        shell
+            .host()
+            .tools
+            .describe(ORIGIN, || Err("The description does not check.".to_owned()));
+        shell.ribbon_command(Command::RunFromDescription {
+            origin: ORIGIN.to_owned(),
+            on: true,
+        });
+
+        shell.handle(Request::Open("reference.adp".into()));
+        assert!(!shell.tabs[shell.active].diagram().unwrap().described);
+        assert_eq!(
+            shell.notice.as_deref(),
+            Some(
+                "Opened reference.adp with its original tool, not the one run from its description: The description \
+                 does not check."
+            )
+        );
+
+        shell.handle(Request::Open("on-call.adp".into()));
+        assert!(!shell.tabs[shell.active].diagram().unwrap().described);
+        assert_eq!(
+            shell.notice.as_deref(),
+            Some("Opened on-call.adp as systems/causal-loop-diagram"),
+            "said once"
+        );
     }
 }
