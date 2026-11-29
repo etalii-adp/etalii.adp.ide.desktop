@@ -1,3 +1,3 @@
 # The etalii.adp commit that vendor/etalii.adp/ copies (specifications/ and definitions/).
 # Change it only with tools/sync-etalii-adp.py.
-commit: a45872b6d5400391bc485c78487746094972de5a
+commit: 9272d41fc89d4981d1979e64fc548603e17332c9

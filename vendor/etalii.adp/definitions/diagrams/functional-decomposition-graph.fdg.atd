@@ -13,7 +13,9 @@ part of etalii/functional-decomposition-graph
 // Every value is read as the text it was written with (FBL 0.5 section 5.2): a position and a size too, which the tool
 // converts as it always has, so `x: "120"` is 120 and `x: 0x10` is not a number. There is no header, so a missing or
 // other version line raises nothing of FBL's; the tool words those itself. A new entry goes after the last entry of
-// its list whatever its type, as the tool has always added one.
+// its list whatever its type, as the tool has always added one. A removed entry leaves the comment lines above it
+// where they are (FBL 0.28 `leadingComments: keep`), as the tool's line splicer always has: a comment there heads the
+// entries after it.
 
 binding fdg family yaml {
   label "Functional decomposition graph"
@@ -43,7 +45,7 @@ binding fdg family yaml {
       constant: { type: ui-element }
       keys: [id, type, name, description, x, y, width]
     }
-    remove { cascade: [ui-child, owns-action, owns-data, owns-function, shows, unknown-connection] }
+    remove { cascade: [ui-child, owns-action, owns-data, owns-function, shows, unknown-connection], leadingComments: keep }
   }
 
   element DataElement as data-element at "/elements/*" {
@@ -62,7 +64,7 @@ binding fdg family yaml {
       constant: { type: data-element }
       keys: [id, type, name, description, x, y, width]
     }
-    remove { cascade: [ui-child, owns-action, owns-data, owns-function, shows, unknown-connection] }
+    remove { cascade: [ui-child, owns-action, owns-data, owns-function, shows, unknown-connection], leadingComments: keep }
   }
 
   element Action as action at "/elements/*" {
@@ -81,7 +83,7 @@ binding fdg family yaml {
       constant: { type: action }
       keys: [id, type, name, description, x, y, width]
     }
-    remove { cascade: [ui-child, owns-action, owns-data, owns-function, shows, unknown-connection] }
+    remove { cascade: [ui-child, owns-action, owns-data, owns-function, shows, unknown-connection], leadingComments: keep }
   }
 
   element Function as function at "/elements/*" {
@@ -100,7 +102,7 @@ binding fdg family yaml {
       constant: { type: function }
       keys: [id, type, name, description, x, y, width]
     }
-    remove { cascade: [ui-child, owns-action, owns-data, owns-function, shows, unknown-connection] }
+    remove { cascade: [ui-child, owns-action, owns-data, owns-function, shows, unknown-connection], leadingComments: keep }
   }
 
   element Comment as comment at "/elements/*" {
@@ -121,7 +123,7 @@ binding fdg family yaml {
       constant: { type: comment }
       keys: [id, type, text, description, x, y, width, height]
     }
-    remove { cascade: [ui-child, owns-action, owns-data, owns-function, shows, unknown-connection] }
+    remove { cascade: [ui-child, owns-action, owns-data, owns-function, shows, unknown-connection], leadingComments: keep }
   }
 
   element UnknownElement as unknown-element at "/elements/*" {
@@ -135,7 +137,7 @@ binding fdg family yaml {
     attribute x from key "x" { read: text, number: { decimals: 4 } }
     attribute y from key "y" { read: text, number: { decimals: 4 } }
     attribute width from key "width" { read: text, number: { decimals: 4 } }
-    remove { cascade: [ui-child, owns-action, owns-data, owns-function, shows, unknown-connection] }
+    remove { cascade: [ui-child, owns-action, owns-data, owns-function, shows, unknown-connection], leadingComments: keep }
   }
 
   element Unreadable as element-not-a-mapping at "/elements/*" {
@@ -161,7 +163,7 @@ binding fdg family yaml {
       constant: { type: ui-child }
       keys: [id, type, from, to, name, description]
     }
-    remove {}
+    remove { leadingComments: keep }
   }
 
   element OwnsAction as owns-action at "/connections/*" {
@@ -183,7 +185,7 @@ binding fdg family yaml {
       constant: { type: owns-action }
       keys: [id, type, from, to, name, description]
     }
-    remove {}
+    remove { leadingComments: keep }
   }
 
   element OwnsData as owns-data at "/connections/*" {
@@ -205,7 +207,7 @@ binding fdg family yaml {
       constant: { type: owns-data }
       keys: [id, type, from, to, name, description]
     }
-    remove {}
+    remove { leadingComments: keep }
   }
 
   element OwnsFunction as owns-function at "/connections/*" {
@@ -227,7 +229,7 @@ binding fdg family yaml {
       constant: { type: owns-function }
       keys: [id, type, from, to, name, description]
     }
-    remove {}
+    remove { leadingComments: keep }
   }
 
   element Shows as shows at "/connections/*" {
@@ -249,7 +251,7 @@ binding fdg family yaml {
       constant: { type: shows }
       keys: [id, type, from, to, name, description]
     }
-    remove {}
+    remove { leadingComments: keep }
   }
 
   element UnknownConnection as unknown-connection at "/connections/*" {
@@ -266,7 +268,7 @@ binding fdg family yaml {
     }
     attribute name from key "name" { empty: keep }
     attribute description from key "description" { read: text, empty: remove }
-    remove {}
+    remove { leadingComments: keep }
   }
 
   element Unreadable as connection-not-a-mapping at "/connections/*" {

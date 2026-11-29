@@ -694,6 +694,9 @@ pub struct RemoveSettings {
     pub cascade: Vec<String>,
     pub remove_container_when_empty: bool,
     pub remove_empty_levels: bool,
+    /// *(FBL 0.28)* yaml: the comment lines directly above the entry stay when it goes (`leadingComments: keep`), as a
+    /// line splicer that knows no comments leaves them; by default they go with it (FBL section 3.4).
+    pub keep_leading_comments: bool,
     /// *(FBL 0.16)* grammar: the lists the entry is written in, innermost first.
     pub parts: Vec<RemovePart>,
     /// *(FBL 0.16)* grammar: what goes when no list of `parts` holds another item.

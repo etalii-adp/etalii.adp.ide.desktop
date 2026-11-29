@@ -1391,6 +1391,7 @@ An agent writing a description is given `grammar/atd.flat.lark`, with which a mo
 - **0.1, amendment of 2026-11-25, an enumeration value by its label** (spec 035, T132, by Peter's choice of 2026-11-25): in a case recorded from a module, §2.3 counts a value of an enumeration attribute the same whether the case states its key or its label. Every case that passed before still passes.
 - **0.1, amendment of 2026-11-25, a move's units** (spec 035, T132, by Peter's choice of 2026-11-25): §2.3 states a move's place and distance in the canvas's units, as a drawing's, and a place as the element's drawn top-left corner, as every case recorded its places but the Wardley map's. The Wardley map's case, whose module moves in its map's 0..1 space, is recorded again with its moves in canvas units.
 - **0.1, amendment of 2026-11-26, a folder's listing** (spec 035, T132, by Peter's choice of 2026-11-26): ATD carries FBL 0.26's `body.listing`, and a reader capability's input (`$defs/ReaderInput`) carries a folder's `listing`, so that a folder reader that counts what a folder holds without reading it (the Ansible structure's) is a capability.
+- **0.1, amendment of 2026-11-28, a rule's leading comments** (spec 035, T132, by Peter's choice of 2026-11-28): ATD carries FBL 0.28's `remove.leadingComments`, with which a binding keeps the comment lines above an entry it removes, and FBL 0.27's retype between rules that read the same entry.
 
 
 ---
@@ -3694,6 +3695,7 @@ Every property of DISL 0.6, DESL 0.2 and FBL 0.8, by the JSON pointer of its sch
 | `fbl.schema.json#/$defs/Remove/properties/parts` | *(FBL 0.16)* the setting `parts` of `remove` | §11.5, §11.9 |
 | `fbl.schema.json#/$defs/Remove/properties/whole` | *(FBL 0.16)* the setting `whole` of `remove` | §11.5, §11.9 |
 | `fbl.schema.json#/$defs/Remove/properties/container` | the setting `container` of `remove` | §11.5 |
+| `fbl.schema.json#/$defs/Remove/properties/leadingComments` | *(FBL 0.28)* the setting `leadingComments` of `remove` | §11.5 |
 | `fbl.schema.json#/$defs/RegistrationSettings/properties/headers` | the setting `headers` of `registration` | §11.6 |
 | `fbl.schema.json#/$defs/RegistrationSettings/properties/blocks` | the setting `blocks` of `registration` | §11.6 |
 | `fbl.schema.json#/$defs/RegistrationSettings/properties/createOnFirstPlacement` | the setting `createOnFirstPlacement` of `registration` | §11.6 |
