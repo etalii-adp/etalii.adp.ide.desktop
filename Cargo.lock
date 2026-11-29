@@ -227,6 +227,8 @@ dependencies = [
  "adp-atd-runtime",
  "adp-context",
  "adp-diagram",
+ "adp-disl",
+ "adp-fbl",
  "serde_json",
 ]
 

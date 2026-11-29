@@ -52,14 +52,14 @@ struct Loaded {
 }
 
 /// A document as it was last read: the texts it was read from, and the workspace and session that hold it.
-struct Reading {
+pub(crate) struct Reading {
     tool: String,
     file_name: String,
-    text: String,
-    registration: Option<String>,
-    workspace: DiagramWorkspace,
-    session: DiagramSession,
-    body_path: PathBuf,
+    pub(crate) text: String,
+    pub(crate) registration: Option<String>,
+    pub(crate) workspace: DiagramWorkspace,
+    pub(crate) session: DiagramSession,
+    pub(crate) body_path: PathBuf,
 }
 
 /// The described tools of one host, and the document it last asked about.
@@ -76,7 +76,7 @@ impl Default for Host {
     }
 }
 
-fn error(sentence: impl Into<String>) -> Json {
+pub(crate) fn error(sentence: impl Into<String>) -> Json {
     json!({ "error": sentence.into() })
 }
 
@@ -301,11 +301,23 @@ impl Host {
         Json::Array(flat)
     }
 
-    /// The path the document last read is held under: what its edits are planned against.
-    pub fn document_path(&self) -> Option<&Path> {
-        self.reading.as_ref().map(|r| r.body_path.as_path())
+    /// Applies one request to the document as `source` holds it: the frame's `EditOutcome`. `confirmed` answers an
+    /// earlier `confirm`, and a request's `params` an earlier `ask`; nothing of an earlier request is remembered.
+    pub fn edit(&mut self, handle: &str, source: &Json, request: &Json, options: &Json, confirmed: bool) -> Json {
+        let _ = options;
+        // An edit changes the reading it is made on, so it is made on one of its own and leaves none behind.
+        self.reading = None;
+        let reading = match self.read(handle, source) {
+            Ok(reading) => reading,
+            Err(error) => return error,
+        };
+        let outcome = edits::run(reading, request, confirmed);
+        self.reading = None;
+        outcome
     }
 }
+
+mod edits;
 
 /// A finding's severity in the frame's four words.
 fn severity_word(severity: &str) -> &'static str {

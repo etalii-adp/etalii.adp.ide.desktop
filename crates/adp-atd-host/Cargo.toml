@@ -15,4 +15,6 @@ adp-atd-check = { path = "../adp-atd-check" }
 adp-atd-runtime = { path = "../adp-atd-runtime" }
 adp-context = { path = "../adp-context" }
 adp-diagram = { path = "../adp-diagram" }
+adp-disl = { path = "../adp-disl" }
+adp-fbl = { path = "../adp-fbl" }
 serde_json = { version = "1", features = ["preserve_order"] }
