@@ -255,35 +255,45 @@ struct LabelRuns<'a> {
     runs: Vec<&'a TextRun>,
 }
 
+impl<'a> LabelRuns<'a> {
+    /// The label's lines in their order, the box they are spread over, and how they are held in it.
+    fn laid_out(&self) -> (Vec<&'a TextRun>, Rect, &'static str) {
+        let mut runs = self.runs.clone();
+        runs.sort_by_key(|run| match run.role {
+            Role::Label { line, .. } => line,
+            _ => 0,
+        });
+        let first = runs[0];
+        let size = first.font.size;
+        // The lines are spread evenly over the box, each drawn about its middle: the box is as tall as the lines are
+        // apart, times their number, and starts half a line above the first one's middle.
+        let pitch = match runs.as_slice() {
+            [a, b, ..] => (b.position.y - a.position.y).abs().max(1.0),
+            _ => size * LINE,
+        };
+        let top = first.position.y - size * MIDDLE - pitch / 2.0;
+        let width = runs
+            .iter()
+            .map(|run| EstimatedMetrics.width(&run.text, run.font.size))
+            .fold(0.0, f64::max);
+        let (x, align) = match first.anchor {
+            TextAnchor::Start => (first.position.x, "start"),
+            TextAnchor::Middle => (first.position.x - width / 2.0, "center"),
+            TextAnchor::End => (first.position.x - width, "end"),
+        };
+        let area = Rect::new(x, top, width, pitch * runs.len() as f64);
+        (runs, area, align)
+    }
+}
+
 /// A label as the frame draws one held at its point: its text, the box its lines are spread over, and how it is
 /// held in it.
 fn label_of(id: &str, label: &LabelRuns<'_>, edit_text: Option<String>) -> Json {
-    let mut runs = label.runs.clone();
-    runs.sort_by_key(|run| match run.role {
-        Role::Label { line, .. } => line,
-        _ => 0,
-    });
+    let (runs, area, align) = label.laid_out();
     let first = runs[0];
     let size = first.font.size;
     let text: Vec<&str> = runs.iter().map(|run| run.text.as_str()).collect();
     let text = text.join("\n");
-    // The lines are spread evenly over the box, each drawn about its middle: the box is as tall as the lines are
-    // apart, times their number, and starts half a line above the first one's middle.
-    let pitch = match runs.as_slice() {
-        [a, b, ..] => (b.position.y - a.position.y).abs().max(1.0),
-        _ => size * LINE,
-    };
-    let top = first.position.y - size * MIDDLE - pitch / 2.0;
-    let width = runs
-        .iter()
-        .map(|run| EstimatedMetrics.width(&run.text, run.font.size))
-        .fold(0.0, f64::max);
-    let (x, align) = match first.anchor {
-        TextAnchor::Start => (first.position.x, "start"),
-        TextAnchor::Middle => (first.position.x - width / 2.0, "center"),
-        TextAnchor::End => (first.position.x - width, "end"),
-    };
-    let area = Rect::new(x, top, width, pitch * runs.len() as f64);
     let mut font = Map::new();
     font.insert("color".into(), paint(&first.font.colour));
     if first.font.weight != 400 {
@@ -479,7 +489,14 @@ pub(crate) fn view(reading: &Reading, drawn: &Drawn) -> Json {
             edges.push(Json::Object(edge));
             continue;
         }
-        let Some(area) = drawn.placed.rects.get(id).copied().or(entry.extent) else {
+        // A node the scene places itself, at the middle of what it stands for, takes the room of what is drawn of it.
+        let drawn_room = entry
+            .labels
+            .iter()
+            .filter(|(_, label)| !label.runs.is_empty())
+            .map(|(_, label)| label.laid_out().1)
+            .fold(entry.extent, |room, area| Some(room.map_or(area, |r| r.union(&area))));
+        let Some(area) = drawn.placed.rects.get(id).copied().or(drawn_room) else {
             continue;
         };
         bounds = Some(bounds.map_or(area, |b| b.union(&area)));
