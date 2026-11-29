@@ -220,6 +220,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "adp-atd-host"
+version = "1.0.0"
+dependencies = [
+ "adp-atd-check",
+ "adp-atd-runtime",
+ "adp-context",
+ "adp-diagram",
+ "adp-disl",
+ "adp-fbl",
+ "serde_json",
+]
+
+[[package]]
 name = "adp-atd-lsp"
 version = "1.0.0"
 dependencies = [

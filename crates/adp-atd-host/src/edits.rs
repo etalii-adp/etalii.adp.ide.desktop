@@ -1,0 +1,291 @@
+//! One request applied to a document (`contracts/described-tool.md`, Edits): what the session of the desktop canvas
+//! does for the same gesture, answered as the frame's `EditOutcome`.
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+
+use adp_context::Prompt;
+use adp_diagram::document::EditedFile;
+use adp_diagram::{ActionOutcome, ActionTarget};
+use adp_disl::IdSource;
+use adp_disl::behavior::ids;
+use serde_json::{Value as Json, json};
+
+use crate::{Reading, error};
+
+/// Ids for what a gesture creates where the specification's own strategy cannot be minted without the model: the
+/// type's name and the first number no element has yet, as the desktop canvas hands them out.
+struct FreshIds {
+    taken: HashSet<String>,
+    issued: RefCell<HashSet<String>>,
+}
+
+impl IdSource for FreshIds {
+    fn next(&self, type_name: &str) -> Result<String, String> {
+        let stem: String = type_name
+            .chars()
+            .enumerate()
+            .flat_map(|(i, c)| {
+                let lower = c.to_lowercase().collect::<Vec<_>>();
+                if c.is_uppercase() && i > 0 {
+                    std::iter::once('-').chain(lower).collect::<Vec<_>>()
+                } else {
+                    lower
+                }
+            })
+            .collect();
+        let mut issued = self.issued.borrow_mut();
+        let id = (1..)
+            .map(|n| format!("{stem}-{n}"))
+            .find(|id| !self.taken.contains(id) && !issued.contains(id))
+            .expect("some number is free");
+        issued.insert(id.clone());
+        Ok(id)
+    }
+}
+
+fn ids_of(reading: &Reading) -> Box<dyn IdSource> {
+    let document = reading.workspace.documents().get(&reading.body_path);
+    let minted = document.and_then(|d| ids::of(d.tool().definition.specification()).ok());
+    match minted {
+        Some(uuids) => Box::new(uuids),
+        None => Box::new(FreshIds {
+            taken: document
+                .map(|d| d.model().diagram.elements().iter().map(|e| e.id()).collect())
+                .unwrap_or_default(),
+            issued: RefCell::default(),
+        }),
+    }
+}
+
+fn node_ids(reading: &Reading) -> HashSet<String> {
+    reading
+        .workspace
+        .documents()
+        .get(&reading.body_path)
+        .map(|d| d.model().diagram.nodes().iter().map(|n| n.id()).collect())
+        .unwrap_or_default()
+}
+
+fn refused(sentence: impl Into<String>) -> Json {
+    json!({ "kind": "refused", "sentence": sentence.into() })
+}
+
+/// The first value of a request's `params`, and its name: the answer to the one question an action asks.
+fn answer_of(request: &Json) -> Option<&str> {
+    request["params"].as_object()?.values().next()?.as_str()
+}
+
+pub(crate) fn run(reading: &mut Reading, request: &Json, confirmed: bool) -> Json {
+    let before = node_ids(reading);
+    reading.workspace.take_executed();
+    let result = match request["kind"].as_str() {
+        Some("action") => return action(reading, request, confirmed, &before),
+        Some("setField") => set_field(reading, request),
+        Some(other) => return error(format!("A request of the kind '{other}' is not known.")),
+        None => return error("The request has no kind."),
+    };
+    match result {
+        Ok(()) => applied(reading, &before),
+        Err(sentence) => refused(sentence),
+    }
+}
+
+fn set_field(reading: &mut Reading, request: &Json) -> Result<(), String> {
+    let field = request["field"].as_str().unwrap_or_default();
+    let value = request["value"].as_str().unwrap_or_default();
+    let id = request["id"].as_str().filter(|id| !id.is_empty());
+    // A row that is shown and not edited says why, to a request that tries all the same.
+    let documents = reading.workspace.documents();
+    let rows = match id {
+        Some(id) => reading.session.properties(documents, &[id]),
+        None => reading.session.diagram_properties(documents),
+    };
+    if let Some(row) = rows.iter().find(|row| row.id == field)
+        && !row.read_only_reason.is_empty()
+    {
+        return Err(row.read_only_reason.clone());
+    }
+    match id {
+        Some(id) => reading
+            .session
+            .set_property(&mut reading.workspace, &[id], field, value),
+        None => reading
+            .session
+            .set_diagram_property(&mut reading.workspace, field, value),
+    }
+}
+
+fn action(reading: &mut Reading, request: &Json, confirmed: bool, before: &HashSet<String>) -> Json {
+    let Some(action_id) = request["action"].as_str() else {
+        return error("The request names no action.");
+    };
+    let target = match request["id"].as_str().filter(|id| !id.is_empty()) {
+        Some(id) => ActionTarget::Element(id.to_owned()),
+        None => ActionTarget::Canvas {
+            x: request["x"].as_f64().unwrap_or(0.0),
+            y: request["y"].as_f64().unwrap_or(0.0),
+        },
+    };
+    let ids = ids_of(reading);
+    let outcome = reading
+        .session
+        .execute(&mut reading.workspace, &target, action_id, ids.as_ref());
+    let outcome = match outcome {
+        ActionOutcome::Prompt(prompt) => {
+            // The same request made again with its answer: the question is asked anew here, and answered at once.
+            let answer = match &prompt {
+                Prompt::Confirm { .. } if confirmed => Some(String::new()),
+                Prompt::Confirm { .. } => None,
+                Prompt::Closed { .. } => None,
+                _ => answer_of(request).map(str::to_owned),
+            };
+            match answer {
+                Some(answer) => {
+                    reading
+                        .session
+                        .answer_with_ids(&mut reading.workspace, &target, action_id, &answer, ids.as_ref())
+                }
+                None => return asked(&prompt, &target),
+            }
+        }
+        other => other,
+    };
+    match outcome {
+        ActionOutcome::Done => applied(reading, before),
+        ActionOutcome::Refused(sentence) => refused(sentence),
+        ActionOutcome::Open { path, element_id } => {
+            let mut open = json!({ "kind": "openLinked", "path": path.to_string_lossy() });
+            if let Some(element) = element_id {
+                open["select"] = json!(element);
+            }
+            open
+        }
+        ActionOutcome::Prompt(prompt) => asked(&prompt, &target),
+    }
+}
+
+/// A question as the frame asks it: a confirmation, or the one value an operation asks for.
+fn asked(prompt: &Prompt, target: &ActionTarget) -> Json {
+    let _ = target;
+    match prompt {
+        Prompt::Confirm {
+            title,
+            message,
+            confirm_label,
+            danger,
+            ..
+        } => json!({
+            "kind": "confirm", "title": title, "message": message, "confirmLabel": confirm_label, "danger": danger,
+        }),
+        Prompt::Input {
+            title,
+            icon,
+            label,
+            initial_value,
+            confirm_label,
+        } => {
+            let mut ask = json!({
+                "kind": "ask", "title": title, "confirmLabel": confirm_label,
+                "fields": [{ "param": "value", "label": label, "initial": initial_value }],
+            });
+            if !icon.is_empty() {
+                ask["icon"] = json!(icon);
+            }
+            ask
+        }
+        Prompt::Choice {
+            title,
+            icon,
+            confirm_label,
+            ..
+        }
+        | Prompt::File {
+            title,
+            icon,
+            confirm_label,
+            ..
+        } => {
+            let mut ask = json!({
+                "kind": "ask", "title": title, "confirmLabel": confirm_label,
+                "fields": [{ "param": "value", "label": title, "initial": "" }],
+            });
+            if !icon.is_empty() {
+                ask["icon"] = json!(icon);
+            }
+            ask
+        }
+        Prompt::Closed { message } => refused(message.clone()),
+    }
+}
+
+/// What the edits just executed changed, as an applied outcome: the body's splices as ranges of the text the
+/// request was made on, the registration's new text where it changed, and the one node the edit added, to select.
+fn applied(reading: &mut Reading, before: &HashSet<String>) -> Json {
+    let executed = reading.workspace.take_executed();
+    let Some(document) = reading.workspace.documents().get(&reading.body_path) else {
+        return error("The document is no longer open.");
+    };
+    let after = document.body_bytes();
+    // One step's splices are ranges of the text as it was: they are the frame's as they are. Several steps each
+    // start from what the one before left, so together they are given as the one range they change.
+    let body_steps: Vec<&adp_diagram::document::EditStep> = executed
+        .iter()
+        .flat_map(|edit| &edit.steps)
+        .filter(|step| step.file == EditedFile::Body)
+        .collect();
+    let splices: Vec<Json> = match body_steps.as_slice() {
+        [] if after == reading.text.as_bytes() => Vec::new(),
+        [one] => one
+            .splices
+            .iter()
+            .map(|s| json!({ "offset": s.start, "length": s.end - s.start, "text": s.text }))
+            .collect(),
+        _ => changed_range(reading.text.as_bytes(), after).into_iter().collect(),
+    };
+    let mut outcome = json!({ "kind": "applied", "splices": splices });
+    let registration = document
+        .registration_bytes()
+        .map(|b| String::from_utf8_lossy(b).into_owned());
+    if registration != reading.registration {
+        outcome["registration"] = match registration {
+            Some(text) => json!(text),
+            None => Json::Null,
+        };
+    }
+    let added: Vec<String> = node_ids(reading)
+        .into_iter()
+        .filter(|id| !before.contains(id))
+        .collect();
+    if let [one] = added.as_slice() {
+        outcome["select"] = json!(one);
+    }
+    outcome
+}
+
+/// The one range in which `before` and `after` differ, as a splice of `before`, on character boundaries; none when
+/// they are the same.
+fn changed_range(before: &[u8], after: &[u8]) -> Option<Json> {
+    if before == after {
+        return None;
+    }
+    let boundary = |bytes: &[u8], at: usize| at == bytes.len() || (bytes[at] & 0xC0) != 0x80;
+    let mut start = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+    while !boundary(before, start) {
+        start -= 1;
+    }
+    let mut tail = before[start..]
+        .iter()
+        .rev()
+        .zip(after[start..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !boundary(before, before.len() - tail) {
+        tail -= 1;
+    }
+    Some(json!({
+        "offset": start,
+        "length": before.len() - tail - start,
+        "text": String::from_utf8_lossy(&after[start..after.len() - tail]),
+    }))
+}
