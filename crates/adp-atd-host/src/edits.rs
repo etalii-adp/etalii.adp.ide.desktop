@@ -129,7 +129,7 @@ fn placed(
     request: &Json,
     gesture: fn(&mut Reading, &Drawn, &Json) -> Result<(), String>,
 ) -> Result<(), String> {
-    let drawn = scene::draw(reading)?;
+    let drawn = scene::draw(reading, &Json::Null)?;
     gesture(reading, &drawn, request)
 }
 
@@ -269,7 +269,7 @@ fn connected(reading: &mut Reading, drawn: &Drawn, request: &Json) -> Result<(),
 /// A toolbox entry dropped at a point: one that runs an operation runs it on the node it lands on, else on the
 /// first selected one, as that node's menu runs it; one that makes an element makes it at the point.
 fn dropped(reading: &mut Reading, request: &Json, confirmed: bool, before: &HashSet<String>) -> Json {
-    let drawn = match scene::draw(reading) {
+    let drawn = match scene::draw(reading, &Json::Null) {
         Ok(drawn) => drawn,
         Err(reason) => return refused(reason),
     };
