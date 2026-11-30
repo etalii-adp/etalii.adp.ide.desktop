@@ -5,6 +5,8 @@
 //! 0.01. Moved from the shell's canvas, so that a host without a window (`atd`, the language server, the validation
 //! of a description) records what the shell's canvas draws.
 
+pub mod placement;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use adp_diagram::{DiagramDocuments, DiagramElement, DiagramSession, ElementKind};

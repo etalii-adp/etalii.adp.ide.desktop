@@ -204,7 +204,8 @@ impl Host {
             Some(findings) => {
                 for finding in findings {
                     let mut one = Map::new();
-                    one.insert("rule".into(), json!(finding.constraint_id));
+                    // The rule's own code where it states one, as every host names the rule.
+                    one.insert("rule".into(), json!(finding.code));
                     one.insert("severity".into(), json!(severity_word(&finding.severity)));
                     one.insert("message".into(), json!(finding.message));
                     one.insert("line".into(), json!(finding.line.map_or(0, |l| (l - 1).max(0))));
@@ -301,6 +302,43 @@ impl Host {
         Json::Array(flat)
     }
 
+    /// What to show of the document: the frame's `Scene`, drawn as the desktop canvas draws it.
+    pub fn view(&mut self, handle: &str, source: &Json, options: &Json) -> Json {
+        let _ = options;
+        let reading = match self.read(handle, source) {
+            Ok(reading) => reading,
+            Err(error) => return error,
+        };
+        match scene::draw(reading) {
+            Ok(drawn) => scene::view(reading, &drawn),
+            Err(reason) => error(reason),
+        }
+    }
+
+    /// One call by its name, with its arguments in order, as a transport hands it over: `load` (the files),
+    /// `findings`, `toolbox` (the tool, the source), `fields` (and the selection), `actions`, `view` (and the
+    /// options), `edit` (the tool, the source, the request, the options, whether it is confirmed).
+    pub fn call(&mut self, method: &str, arguments: &Json) -> Json {
+        let argument = |index: usize| &arguments[index];
+        let tool = argument(0).as_str().unwrap_or_default().to_owned();
+        match method {
+            "load" => self.load(argument(0)),
+            "findings" => self.findings(&tool, argument(1)),
+            "toolbox" => self.toolbox(&tool, argument(1)),
+            "fields" => self.fields(&tool, argument(1), argument(2)),
+            "actions" => self.actions(&tool, argument(1), argument(2), argument(3)),
+            "view" => self.view(&tool, argument(1), argument(2)),
+            "edit" => self.edit(
+                &tool,
+                argument(1),
+                argument(2),
+                argument(3),
+                argument(4).as_bool().unwrap_or(false),
+            ),
+            other => error(format!("There is no call named '{other}'.")),
+        }
+    }
+
     /// Applies one request to the document as `source` holds it: the frame's `EditOutcome`. `confirmed` answers an
     /// earlier `confirm`, and a request's `params` an earlier `ask`; nothing of an earlier request is remembered.
     pub fn edit(&mut self, handle: &str, source: &Json, request: &Json, options: &Json, confirmed: bool) -> Json {
@@ -318,6 +356,7 @@ impl Host {
 }
 
 mod edits;
+mod scene;
 
 /// A finding's severity in the frame's four words.
 fn severity_word(severity: &str) -> &'static str {

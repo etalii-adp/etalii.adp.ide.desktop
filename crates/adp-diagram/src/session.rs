@@ -1304,6 +1304,18 @@ impl DiagramSession {
             .or_else(|| definition.operation_entry(&menu, &self.env, action_id))
     }
 
+    /// Whether action `action_id` of `target`'s menu edits the element's label: what it asks is then the label's text,
+    /// which a canvas asks in place over the element.
+    pub fn edits_label(&self, documents: &DiagramDocuments, target: &ActionTarget, action_id: &str) -> bool {
+        self.view.is_none()
+            && matches!(target, ActionTarget::Element(_))
+            && self
+                .document(documents)
+                .ok()
+                .and_then(|document| self.entry(document, target, action_id))
+                .is_some_and(|entry| entry.kind == "editLabel")
+    }
+
     /// Runs action `action_id` of `target`'s menu: an operation is run by the specification's behaviour and written
     /// as one command, a deletion asks its confirmation first when the specification states one. Executing an action
     /// only finds the actions its target offers.
@@ -1904,6 +1916,23 @@ impl DiagramSession {
         y: f64,
         ids: &dyn IdSource,
     ) -> Result<(), String> {
+        self.connect_to_new_end(workspace, relation_type, source, "target", x, y, ids)
+    }
+
+    /// [`DiagramSession::connect_to_new`], the end that is made being `new_end`, `source` or `target`: a line drawn
+    /// out of an anchor its edge's `connect.from` maps to the target makes the relation's source (DISL section 6.10).
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_to_new_end(
+        &self,
+        workspace: &mut DiagramWorkspace,
+        relation_type: &str,
+        existing: &str,
+        new_end: &str,
+        x: f64,
+        y: f64,
+        ids: &dyn IdSource,
+    ) -> Result<(), String> {
+        let source = existing;
         if self.view.is_some() {
             return Err(NOT_OFFERED.to_owned());
         }
@@ -1916,7 +1945,7 @@ impl DiagramSession {
             relation_type,
             &working,
             &existing,
-            "target",
+            new_end,
             &position_at(document, x, y),
             ids,
             Some(&self.env),

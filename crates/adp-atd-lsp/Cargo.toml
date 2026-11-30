@@ -31,6 +31,8 @@ serde_json = { version = "1", features = ["preserve_order"] }
 lsp-server = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+# The described tools a host that draws asks for, exported from the WebAssembly beside the server (spec 095).
+adp-atd-host = { path = "../adp-atd-host" }
 wasm-bindgen = { workspace = true }
 js-sys = "0.3"
 

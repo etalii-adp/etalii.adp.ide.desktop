@@ -92,6 +92,15 @@ fn the_findings_are_located_by_a_zero_based_line_and_name_their_element() {
     let tool = loaded(&mut host);
     let clean = host.findings(&tool, &source("on-call"));
     assert!(clean.as_array().is_some(), "{clean}");
+    // A rule is named by its own code, as every host names it.
+    let reference = host.findings(&tool, &source("reference"));
+    let rules: Vec<&str> = reference
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["rule"].as_str())
+        .collect();
+    assert_eq!(rules, ["causal-loop.label-disagrees", "causal-loop.undecidable-loop"]);
     // A link to a variable that is not there: reported on its line, counted from 0.
     let mut broken = source("on-call");
     let text = format!("{}link toil -> nowhere +\n", broken["text"].as_str().unwrap());

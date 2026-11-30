@@ -11,6 +11,9 @@ use adp_disl::IdSource;
 use adp_disl::behavior::ids;
 use serde_json::{Value as Json, json};
 
+use adp_scene::{Point, Rect};
+
+use crate::scene::{self, Drawn};
 use crate::{Reading, error};
 
 /// Ids for what a gesture creates where the specification's own strategy cannot be minted without the model: the
@@ -82,6 +85,10 @@ pub(crate) fn run(reading: &mut Reading, request: &Json, confirmed: bool) -> Jso
     let result = match request["kind"].as_str() {
         Some("action") => return action(reading, request, confirmed, &before),
         Some("setField") => set_field(reading, request),
+        Some("move") => placed(reading, request, moved),
+        Some("rename") => placed(reading, request, renamed),
+        Some("connect") => placed(reading, request, connected),
+        Some("drop") => return dropped(reading, request, confirmed, &before),
         Some(other) => return error(format!("A request of the kind '{other}' is not known.")),
         None => return error("The request has no kind."),
     };
@@ -116,6 +123,202 @@ fn set_field(reading: &mut Reading, request: &Json) -> Result<(), String> {
     }
 }
 
+/// A gesture that reads where things are drawn: made on the document as it is drawn now.
+fn placed(
+    reading: &mut Reading,
+    request: &Json,
+    gesture: fn(&mut Reading, &Drawn, &Json) -> Result<(), String>,
+) -> Result<(), String> {
+    let drawn = scene::draw(reading)?;
+    gesture(reading, &drawn, request)
+}
+
+/// An element dropped with its top-left corner at a point of the canvas: where its notation keeps its place, in
+/// the units it keeps it in.
+fn moved(reading: &mut Reading, drawn: &Drawn, request: &Json) -> Result<(), String> {
+    let id = request["id"].as_str().unwrap_or_default();
+    let rect = drawn.placed.rects.get(id).ok_or("There is no such element to move.")?;
+    let mapping = drawn.placed.mappings.get(id).copied().unwrap_or_default();
+    let (x, y) = (
+        request["x"].as_f64().unwrap_or(rect.x),
+        request["y"].as_f64().unwrap_or(rect.y),
+    );
+    let (x, y) = mapping.to_domain(Rect::new(x, y, rect.width, rect.height));
+    reading
+        .session
+        .move_elements(&mut reading.workspace, &[(id.to_owned(), x, y)])
+}
+
+/// Text edited in place: the first label the element draws.
+fn renamed(reading: &mut Reading, drawn: &Drawn, request: &Json) -> Result<(), String> {
+    let id = request["id"].as_str().unwrap_or_default();
+    // A node's label by its id, as the scene draws it; a relation's first, as its notation names it.
+    let of_relation = || {
+        let type_name = reading
+            .session
+            .delivered()
+            .iter()
+            .find(|e| e.id == id && e.kind == adp_diagram::ElementKind::Relation)?
+            .element_type
+            .clone();
+        let labels = drawn
+            .definition
+            .specification
+            .root()
+            .get("notation")?
+            .get("edges")?
+            .get(&type_name)?
+            .get("labels")?;
+        let first = labels.as_array()?.first()?;
+        Some(first.get("id").and_then(Json::as_str).unwrap_or("label").to_owned())
+    };
+    let label = drawn
+        .first_label(id)
+        .or_else(of_relation)
+        .ok_or("This has no label to rename here.")?;
+    let text = request["text"].as_str().unwrap_or_default();
+    reading.session.edit_label(&mut reading.workspace, id, &label, text)
+}
+
+/// A relation drawn from one element to another, or let go over the empty canvas: the first relation type the two
+/// admit, as the desktop canvas chooses it. The element the line was drawn out of is the relation's source, or its
+/// target where the edge's `connect.from` maps the anchor it was drawn out of to that end (DISL section 6.10).
+fn connected(reading: &mut Reading, drawn: &Drawn, request: &Json) -> Result<(), String> {
+    let pressed = request["from"].as_str().unwrap_or_default();
+    let released = request["to"].as_str().filter(|to| !to.is_empty());
+    let anchor = request["fromAnchor"].as_str();
+    let documents = reading.workspace.documents();
+    // Whether a line of `relation` drawn out of the anchor starts at the relation's target.
+    let from_target = |relation: &str| {
+        let edge = drawn
+            .definition
+            .specification
+            .root()
+            .get("notation")?
+            .get("edges")?
+            .get(relation)?;
+        Some(edge.get("connect")?.get("from")?.get(anchor?)?.as_str()? == "target")
+    };
+    let ids = ids_of(reading);
+    match released {
+        Some(released) => {
+            // The types that run from the pressed element to the released one, then those that run the other way
+            // and are drawn out of an anchor that says so.
+            let forward = reading
+                .session
+                .relation_types_between(documents, pressed, Some(released))
+                .into_iter()
+                .filter(|t| from_target(t) != Some(true))
+                .map(|t| (t, false));
+            let backward = reading
+                .session
+                .relation_types_between(documents, released, Some(pressed))
+                .into_iter()
+                .filter(|t| from_target(t) == Some(true))
+                .map(|t| (t, true));
+            let (relation, turned) = backward
+                .chain(forward)
+                .find(|(t, _)| {
+                    released != pressed
+                        || drawn
+                            .definition
+                            .relation_type(t)
+                            .is_some_and(|r| r.endpoints.allow_self)
+                })
+                .ok_or("Nothing in this diagram connects these two.")?;
+            let (source, target) = if turned {
+                (released, pressed)
+            } else {
+                (pressed, released)
+            };
+            reading
+                .session
+                .connect(&mut reading.workspace, &relation, source, target, ids.as_ref())
+        }
+        None => {
+            // Only a relation that declares the release on empty canvas meaningful makes its other end there.
+            let relation = reading
+                .session
+                .relation_types_between(documents, pressed, None)
+                .into_iter()
+                .find(|t| drawn.definition.relation_type(t).is_some_and(|r| r.empty_release))
+                .ok_or("Nothing in this diagram is drawn to an empty place.")?;
+            let new_end = if from_target(&relation) == Some(true) {
+                "source"
+            } else {
+                "target"
+            };
+            // A described tool's operations read the point of the canvas itself.
+            let at = Point::new(
+                request["toPoint"]["x"].as_f64().unwrap_or(0.0),
+                request["toPoint"]["y"].as_f64().unwrap_or(0.0),
+            );
+            reading.session.connect_to_new_end(
+                &mut reading.workspace,
+                &relation,
+                pressed,
+                new_end,
+                at.x,
+                at.y,
+                ids.as_ref(),
+            )
+        }
+    }
+}
+
+/// A toolbox entry dropped at a point: one that runs an operation runs it on the node it lands on, else on the
+/// first selected one, as that node's menu runs it; one that makes an element makes it at the point.
+fn dropped(reading: &mut Reading, request: &Json, confirmed: bool, before: &HashSet<String>) -> Json {
+    let drawn = match scene::draw(reading) {
+        Ok(drawn) => drawn,
+        Err(reason) => return refused(reason),
+    };
+    let entry = request["entry"].as_str().unwrap_or_default();
+    let at = Point::new(
+        request["x"].as_f64().unwrap_or(0.0),
+        request["y"].as_f64().unwrap_or(0.0),
+    );
+    if let Some(operation) = reading.session.tool_operation(reading.workspace.documents(), entry) {
+        let landed = drawn.node_at(at).or_else(|| {
+            request["selected"]
+                .as_array()
+                .and_then(|s| s.first())
+                .and_then(Json::as_str)
+                .map(str::to_owned)
+        });
+        let Some(element) = landed else {
+            return refused("Drop this on the element it is for.");
+        };
+        // The entry of the element's menu that runs the tool's operation, asked and answered as any action is.
+        let target = ActionTarget::Element(element.clone());
+        let menu = reading.session.actions(reading.workspace.documents(), &target);
+        let offered = reading
+            .session
+            .toolbox(reading.workspace.documents())
+            .into_iter()
+            .find(|item| item.id == entry)
+            .map(|item| item.drop_action_id)
+            .filter(|action| !action.is_empty());
+        let _ = (operation, menu);
+        let Some(action_id) = offered else {
+            return refused("This cannot be dropped on an element.");
+        };
+        let mut as_action = request.clone();
+        as_action["action"] = json!(action_id);
+        as_action["id"] = json!(element);
+        return action(reading, &as_action, confirmed, before);
+    }
+    // A described tool's operations read the point of the canvas itself.
+    let ids = ids_of(reading);
+    match reading
+        .session
+        .drop_tool(&mut reading.workspace, entry, at.x, at.y, ids.as_ref())
+    {
+        Ok(()) => applied(reading, before),
+        Err(sentence) => refused(sentence),
+    }
+}
+
 fn action(reading: &mut Reading, request: &Json, confirmed: bool, before: &HashSet<String>) -> Json {
     let Some(action_id) = request["action"].as_str() else {
         return error("The request names no action.");
@@ -127,6 +330,15 @@ fn action(reading: &mut Reading, request: &Json, confirmed: bool, before: &HashS
             y: request["y"].as_f64().unwrap_or(0.0),
         },
     };
+    // An entry that edits a label asks its text in place over the element, and is then made as a rename.
+    if answer_of(request).is_none()
+        && let ActionTarget::Element(id) = &target
+        && reading
+            .session
+            .edits_label(reading.workspace.documents(), &target, action_id)
+    {
+        return json!({ "kind": "editInPlace", "id": id, "multiline": false });
+    }
     let ids = ids_of(reading);
     let outcome = reading
         .session
@@ -235,13 +447,8 @@ fn applied(reading: &mut Reading, before: &HashSet<String>) -> Json {
         .filter(|step| step.file == EditedFile::Body)
         .collect();
     let splices: Vec<Json> = match body_steps.as_slice() {
-        [] if after == reading.text.as_bytes() => Vec::new(),
-        [one] => one
-            .splices
-            .iter()
-            .map(|s| json!({ "offset": s.start, "length": s.end - s.start, "text": s.text }))
-            .collect(),
-        _ => changed_range(reading.text.as_bytes(), after).into_iter().collect(),
+        [] => changed_range(reading.text.as_bytes(), after).into_iter().collect(),
+        steps => composed(reading.text.len(), steps),
     };
     let mut outcome = json!({ "kind": "applied", "splices": splices });
     let registration = document
@@ -261,6 +468,106 @@ fn applied(reading: &mut Reading, before: &HashSet<String>) -> Json {
         outcome["select"] = json!(one);
     }
     outcome
+}
+
+/// A stretch of a text as its steps leave it: bytes of the text as it was, or text a step put in.
+enum Piece {
+    Kept { start: usize, end: usize },
+    Put(String),
+}
+
+impl Piece {
+    fn len(&self) -> usize {
+        match self {
+            Piece::Kept { start, end } => end - start,
+            Piece::Put(text) => text.len(),
+        }
+    }
+
+    /// The piece cut at `at` bytes into it.
+    fn cut(self, at: usize) -> (Piece, Piece) {
+        match self {
+            Piece::Kept { start, end } => (
+                Piece::Kept { start, end: start + at },
+                Piece::Kept { start: start + at, end },
+            ),
+            Piece::Put(text) => {
+                let (head, tail) = text.split_at(at);
+                (Piece::Put(head.to_owned()), Piece::Put(tail.to_owned()))
+            }
+        }
+    }
+}
+
+/// The splices of several steps as splices of the text as it was before the first: each step's splices are ranges
+/// of what the step before left, so the text is followed as pieces of the original and of what was put in, and
+/// what lies between two kept stretches is one splice.
+fn composed(length: usize, steps: &[&adp_diagram::document::EditStep]) -> Vec<Json> {
+    let mut pieces = vec![Piece::Kept { start: 0, end: length }];
+    for step in steps {
+        // From the last to the first, so that a splice does not move the ranges of those before it.
+        let mut splices: Vec<_> = step.splices.iter().collect();
+        splices.sort_by_key(|s| std::cmp::Reverse(s.start));
+        for splice in splices {
+            let mut next = Vec::with_capacity(pieces.len() + 2);
+            let mut at = 0;
+            let mut put = false;
+            for piece in pieces {
+                let (from, to) = (at, at + piece.len());
+                at = to;
+                if to <= splice.start || from >= splice.end {
+                    // Wholly outside the range; the new text goes in before the first piece at or after its start.
+                    if !put && from >= splice.start {
+                        next.push(Piece::Put(splice.text.clone()));
+                        put = true;
+                    }
+                    next.push(piece);
+                    continue;
+                }
+                let head = splice.start.saturating_sub(from);
+                let tail = to.saturating_sub(splice.end);
+                let (before, rest) = piece.cut(head);
+                if before.len() > 0 {
+                    next.push(before);
+                }
+                if !put {
+                    next.push(Piece::Put(splice.text.clone()));
+                    put = true;
+                }
+                let kept = rest.len() - tail;
+                let (_, after) = rest.cut(kept);
+                if after.len() > 0 {
+                    next.push(after);
+                }
+            }
+            if !put {
+                next.push(Piece::Put(splice.text.clone()));
+            }
+            pieces = next;
+        }
+    }
+    // What lies between two kept stretches, and what was put there, is one splice of the original.
+    let mut splices = Vec::new();
+    let mut origin = 0;
+    let mut text = String::new();
+    let flush = |from: usize, to: usize, text: &mut String, splices: &mut Vec<Json>| {
+        if to > from || !text.is_empty() {
+            splices.push(json!({ "offset": from, "length": to - from, "text": std::mem::take(text) }));
+        }
+    };
+    for piece in &pieces {
+        match piece {
+            Piece::Kept { start, end } => {
+                if end > start {
+                    flush(origin, *start, &mut text, &mut splices);
+                    origin = *end;
+                }
+            }
+            Piece::Put(put) => text.push_str(put),
+        }
+    }
+    flush(origin, length, &mut text, &mut splices);
+    splices
 }
 
 /// The one range in which `before` and `after` differ, as a splice of `before`, on character boundaries; none when
@@ -288,4 +595,16 @@ fn changed_range(before: &[u8], after: &[u8]) -> Option<Json> {
         "length": before.len() - tail - start,
         "text": String::from_utf8_lossy(&after[start..after.len() - tail]),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_text_that_changed_in_one_place_is_one_splice_on_character_boundaries() {
+        let range = changed_range("aé b".as_bytes(), "aè b".as_bytes()).unwrap();
+        assert_eq!(range, json!({ "offset": 1, "length": 2, "text": "è" }));
+        assert!(changed_range(b"same", b"same").is_none());
+    }
 }

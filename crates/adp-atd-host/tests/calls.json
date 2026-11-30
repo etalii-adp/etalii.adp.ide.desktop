@@ -1,0 +1,22 @@
+[
+  { "method": "findings", "arguments": ["$tool", "$source"] },
+  { "method": "toolbox", "arguments": ["$tool", "$source"] },
+  { "method": "fields", "arguments": ["$tool", "$source", []] },
+  { "method": "fields", "arguments": ["$tool", "$source", ["link:population|births"]] },
+  { "method": "fields", "arguments": ["$tool", "$source", ["loop:R3"]] },
+  { "method": "actions", "arguments": ["$tool", "$source", [], {}] },
+  { "method": "actions", "arguments": ["$tool", "$source", ["variable:deaths"], {}] },
+  { "method": "view", "arguments": ["$tool", "$source", {}] },
+  { "method": "edit", "arguments": ["$tool", "$source", { "kind": "action", "action": "causal-loop.make-negative", "id": "link:population|births" }, {}, false] },
+  { "method": "edit", "arguments": ["$tool", "$source", { "kind": "action", "action": "causal-loop.remove-variable", "id": "variable:deaths" }, {}, false] },
+  { "method": "edit", "arguments": ["$tool", "$source", { "kind": "action", "action": "causal-loop.remove-variable", "id": "variable:deaths" }, {}, true] },
+  { "method": "edit", "arguments": ["$tool", "$source", { "kind": "action", "action": "causal-loop.add-link", "id": "variable:deaths", "params": { "value": "sanitation" } }, {}, false] },
+  { "method": "edit", "arguments": ["$tool", "$source", { "kind": "action", "action": "causal-loop.arrange" }, {}, false] },
+  { "method": "edit", "arguments": ["$tool", "$source", { "kind": "setField", "id": "variable:births", "field": "causal-loop.variable-label", "value": "Births per year" }, {}, false] },
+  { "method": "edit", "arguments": ["$tool", "$source", { "kind": "move", "id": "variable:crowding", "x": 100, "y": -80 }, {}, false] },
+  { "method": "edit", "arguments": ["$tool", "$source", { "kind": "drop", "entry": "causal-loop.toolbox.variable", "x": 300, "y": -200 }, {}, false] },
+  { "method": "edit", "arguments": ["$tool", "$source", { "kind": "connect", "from": "variable:deaths", "to": "variable:sanitation" }, {}, false] },
+  { "method": "edit", "arguments": ["$tool", "$source", { "kind": "rename", "id": "variable:births", "text": "Births per year" }, {}, false] },
+  { "method": "edit", "arguments": ["$tool", "$source", { "kind": "teleport" }, {}, false] },
+  { "method": "nothing", "arguments": [] }
+]
