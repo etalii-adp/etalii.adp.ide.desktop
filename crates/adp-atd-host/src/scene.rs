@@ -3,10 +3,11 @@
 //! shape, its parts and its labels, an edge with its line, its ends' markers and its labels. Nothing here knows a
 //! tool type: a primitive is told by its owner and its role alone.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use adp_diagram::ElementKind;
 use adp_disl::DislEnv;
+use adp_disl::derivation::gestures;
 use adp_drawing::placement::{self, Placed};
 use adp_scene::definition::compartments::Folding;
 use adp_scene::definition::labels::TextAnchor;
@@ -69,7 +70,7 @@ impl Drawn {
 }
 
 /// Draws the document of `reading` as the desktop canvas draws it, with text measured by estimate.
-pub(crate) fn draw(reading: &Reading) -> Result<Drawn, String> {
+pub(crate) fn draw(reading: &Reading, options: &Json) -> Result<Drawn, String> {
     let documents = reading.workspace.documents();
     let document = documents.get(&reading.body_path).ok_or("The document is not open.")?;
     let specification = document.tool().definition.specification();
@@ -107,13 +108,29 @@ pub(crate) fn draw(reading: &Reading) -> Result<Drawn, String> {
         module,
         time_scale,
     );
+    // What lies under a node this viewer folded is not drawn (the frame's `collapsed`, by id).
+    let folded = |id: &str| options["collapsed"][id] == true;
+    let hidden: HashSet<String> = diagram
+        .elements()
+        .iter()
+        .filter(|e| std::iter::successors(e.parent(), |p| p.parent()).any(|a| folded(&a.id())))
+        .map(|e| e.id())
+        .collect();
+    let shown: Option<HashSet<String>> = (!hidden.is_empty()).then(|| {
+        diagram
+            .elements()
+            .iter()
+            .map(|e| e.id())
+            .filter(|id| !hidden.contains(id))
+            .collect()
+    });
     let folding = Folding::default();
     let options = SceneOptions {
         selection: &[],
         folding: &folding,
         metrics: &EstimatedMetrics,
         plugins: &StandardRoutePlugins,
-        shown: None,
+        shown: shown.as_ref(),
     };
     let scene = build_scene(&definition, &evaluator, diagram, &placed.rects, &options);
     // Every token a colour of the scene names, in the two modes a host draws in.
@@ -515,8 +532,11 @@ impl<'a> Pieces<'a> {
 }
 
 /// The frame's `Scene` of a drawn document.
-pub(crate) fn view(reading: &Reading, drawn: &Drawn) -> Json {
+pub(crate) fn view(reading: &Reading, drawn: &Drawn, options: &Json) -> Json {
     let documents = reading.workspace.documents();
+    let specification = &drawn.definition.specification;
+    let diagram = documents.get(&reading.body_path).map(|d| &d.model().diagram);
+    let env = DislEnv::default();
     let elements = reading.session.delivered();
     let by_id: HashMap<&str, &adp_diagram::DiagramElement> = elements.iter().map(|e| (e.id.as_str(), e)).collect();
     let mut order: Vec<(bool, String)> = Vec::new();
@@ -684,7 +704,10 @@ pub(crate) fn view(reading: &Reading, drawn: &Drawn) -> Json {
         if let Some(tooltip) = entry.body.and_then(|b| b.tooltip.clone()) {
             node.insert("tooltip".into(), json!(tooltip));
         }
-        node.insert("movable".into(), json!({ "x": draggable, "y": draggable }));
+        // A node is moved along an axis its notation does not leave to a layout (DISL section 6.9).
+        let notation = adp_scene::notation::compile::node_notation(specification, &type_name);
+        let free = |axis: &str| draggable && notation["placement"][axis].get("layout").is_none();
+        node.insert("movable".into(), json!({ "x": free("x"), "y": free("y") }));
         node.insert("resizable".into(), json!({ "x": entry.resizes, "y": entry.resizes }));
         // A line may be drawn out of a node some relation may leave.
         let leaves = connects && !reading.session.relation_types_between(documents, id, None).is_empty();
@@ -701,8 +724,20 @@ pub(crate) fn view(reading: &Reading, drawn: &Drawn) -> Json {
             node.insert("anchors".into(), Json::Array(anchors));
         }
         node.insert("selectable".into(), json!(true));
-        node.insert("deletable".into(), json!(element_type.is_some_and(|t| t.deletable)));
+        let element = diagram.and_then(|d| d.element_by_id(id));
+        // Deletable where its type is and nothing the notation states refuses this one.
+        let deletable = element_type.is_some_and(|t| t.deletable)
+            && element
+                .as_ref()
+                .is_none_or(|e| gestures::delete(specification, e, Some(&env)).is_empty());
+        node.insert("deletable".into(), json!(deletable));
         node.insert("dimmed".into(), json!(false));
+        // A node whose container can be collapsed and that holds something can be folded (DISL section 6.7).
+        let holds = element.as_ref().is_some_and(|e| !e.children().is_empty());
+        if notation["container"]["collapsible"] == true && holds {
+            let folded = options["collapsed"][id.as_str()] == true;
+            node.insert("fold".into(), json!(if folded { "folded" } else { "unfolded" }));
+        }
         nodes.push(Json::Object(node));
     }
     let _ = ElementKind::Node;

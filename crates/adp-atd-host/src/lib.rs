@@ -309,8 +309,8 @@ impl Host {
             Ok(reading) => reading,
             Err(error) => return error,
         };
-        match scene::draw(reading) {
-            Ok(drawn) => scene::view(reading, &drawn),
+        match scene::draw(reading, options) {
+            Ok(drawn) => scene::view(reading, &drawn, options),
             Err(reason) => error(reason),
         }
     }
@@ -433,6 +433,11 @@ fn shortcut_text(shortcut: &Shortcut) -> String {
     if shortcut.shift {
         parts.push("Shift".to_owned());
     }
-    parts.push(shortcut.key.clone());
+    // A key is told by the name a menu shows it by.
+    parts.push(if shortcut.key == " " {
+        "Space".to_owned()
+    } else {
+        shortcut.key.clone()
+    });
     parts.join("+")
 }
