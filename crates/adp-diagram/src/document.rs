@@ -1376,6 +1376,21 @@ fn placement_of(specification: &adp_disl::DislSpecification, change: &DislChange
     else {
         return None;
     };
+    // A node its notation places by two of its attributes keeps its place in them, and none in the registration.
+    let placed_by = |axis: &str| {
+        specification
+            .root()
+            .get("notation")?
+            .get("nodes")?
+            .get(type_name)?
+            .get("placement")?
+            .get(axis)?
+            .get("attribute")?
+            .as_str()
+    };
+    if placed_by("x").is_some() && placed_by("y").is_some() {
+        return None;
+    }
     let x = at.get("x")?.as_number()?;
     let y = at.get("y")?.as_number()?;
     let id = natural_ids::id_of(specification, type_name, attributes).unwrap_or_else(|| id.clone());

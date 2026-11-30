@@ -104,6 +104,11 @@ fn a_drop_is_made_at_the_point_of_the_canvas_and_the_row_is_the_descriptions_to_
     let outcome = host.edit(&tool, &source, &request, &json!({}), false);
     let text = spliced(&source, &outcome);
     assert!(text.contains("x: 700\r\n    row: 5"), "sixty units a row: {outcome}");
+    assert_eq!(
+        outcome.get("registration"),
+        None,
+        "its place is the body's to keep: {outcome}"
+    );
 }
 
 #[test]
