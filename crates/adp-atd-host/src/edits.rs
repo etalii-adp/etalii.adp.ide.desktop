@@ -181,44 +181,87 @@ fn renamed(reading: &mut Reading, drawn: &Drawn, request: &Json) -> Result<(), S
 }
 
 /// A relation drawn from one element to another, or let go over the empty canvas: the first relation type the two
-/// admit, as the desktop canvas chooses it.
+/// admit, as the desktop canvas chooses it. The element the line was drawn out of is the relation's source, or its
+/// target where the edge's `connect.from` maps the anchor it was drawn out of to that end (DISL section 6.10).
 fn connected(reading: &mut Reading, drawn: &Drawn, request: &Json) -> Result<(), String> {
-    let source = request["from"].as_str().unwrap_or_default();
-    let target = request["to"].as_str().filter(|to| !to.is_empty());
-    let types = reading
-        .session
-        .relation_types_between(reading.workspace.documents(), source, target);
+    let pressed = request["from"].as_str().unwrap_or_default();
+    let released = request["to"].as_str().filter(|to| !to.is_empty());
+    let anchor = request["fromAnchor"].as_str();
+    let documents = reading.workspace.documents();
+    // Whether a line of `relation` drawn out of the anchor starts at the relation's target.
+    let from_target = |relation: &str| {
+        let edge = drawn
+            .definition
+            .specification
+            .root()
+            .get("notation")?
+            .get("edges")?
+            .get(relation)?;
+        Some(edge.get("connect")?.get("from")?.get(anchor?)?.as_str()? == "target")
+    };
     let ids = ids_of(reading);
-    match target {
-        Some(target) => {
-            let relation = types
+    match released {
+        Some(released) => {
+            // The types that run from the pressed element to the released one, then those that run the other way
+            // and are drawn out of an anchor that says so.
+            let forward = reading
+                .session
+                .relation_types_between(documents, pressed, Some(released))
                 .into_iter()
-                .find(|t| {
-                    target != source
+                .filter(|t| from_target(t) != Some(true))
+                .map(|t| (t, false));
+            let backward = reading
+                .session
+                .relation_types_between(documents, released, Some(pressed))
+                .into_iter()
+                .filter(|t| from_target(t) == Some(true))
+                .map(|t| (t, true));
+            let (relation, turned) = backward
+                .chain(forward)
+                .find(|(t, _)| {
+                    released != pressed
                         || drawn
                             .definition
                             .relation_type(t)
                             .is_some_and(|r| r.endpoints.allow_self)
                 })
                 .ok_or("Nothing in this diagram connects these two.")?;
+            let (source, target) = if turned {
+                (released, pressed)
+            } else {
+                (pressed, released)
+            };
             reading
                 .session
                 .connect(&mut reading.workspace, &relation, source, target, ids.as_ref())
         }
         None => {
-            // Only a relation that declares the release on empty canvas meaningful makes its target there.
-            let relation = types
+            // Only a relation that declares the release on empty canvas meaningful makes its other end there.
+            let relation = reading
+                .session
+                .relation_types_between(documents, pressed, None)
                 .into_iter()
                 .find(|t| drawn.definition.relation_type(t).is_some_and(|r| r.empty_release))
                 .ok_or("Nothing in this diagram is drawn to an empty place.")?;
+            let new_end = if from_target(&relation) == Some(true) {
+                "source"
+            } else {
+                "target"
+            };
+            // A described tool's operations read the point of the canvas itself.
             let at = Point::new(
                 request["toPoint"]["x"].as_f64().unwrap_or(0.0),
                 request["toPoint"]["y"].as_f64().unwrap_or(0.0),
             );
-            // A described tool's operations read the point of the canvas itself.
-            reading
-                .session
-                .connect_to_new(&mut reading.workspace, &relation, source, at.x, at.y, ids.as_ref())
+            reading.session.connect_to_new_end(
+                &mut reading.workspace,
+                &relation,
+                pressed,
+                new_end,
+                at.x,
+                at.y,
+                ids.as_ref(),
+            )
         }
     }
 }

@@ -1916,6 +1916,23 @@ impl DiagramSession {
         y: f64,
         ids: &dyn IdSource,
     ) -> Result<(), String> {
+        self.connect_to_new_end(workspace, relation_type, source, "target", x, y, ids)
+    }
+
+    /// [`DiagramSession::connect_to_new`], the end that is made being `new_end`, `source` or `target`: a line drawn
+    /// out of an anchor its edge's `connect.from` maps to the target makes the relation's source (DISL section 6.10).
+    #[allow(clippy::too_many_arguments)]
+    pub fn connect_to_new_end(
+        &self,
+        workspace: &mut DiagramWorkspace,
+        relation_type: &str,
+        existing: &str,
+        new_end: &str,
+        x: f64,
+        y: f64,
+        ids: &dyn IdSource,
+    ) -> Result<(), String> {
+        let source = existing;
         if self.view.is_some() {
             return Err(NOT_OFFERED.to_owned());
         }
@@ -1928,7 +1945,7 @@ impl DiagramSession {
             relation_type,
             &working,
             &existing,
-            "target",
+            new_end,
             &position_at(document, x, y),
             ids,
             Some(&self.env),

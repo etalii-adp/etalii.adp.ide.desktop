@@ -132,3 +132,25 @@ fn an_entry_that_edits_a_label_asks_it_in_place_and_a_rename_writes_it() {
         "{outcome}"
     );
 }
+
+#[test]
+fn a_line_drawn_out_of_the_side_its_edge_maps_to_the_target_runs_towards_the_node_it_was_drawn_out_of() {
+    let mut host = Host::default();
+    let tool = tool(&mut host);
+    let source = services();
+    let drawn =
+        |anchor: &str| json!({ "kind": "connect", "from": "payment-service", "to": "orders-db", "fromAnchor": anchor });
+    let right = spliced(&source, &host.edit(&tool, &source, &drawn("right"), &json!({}), false));
+    assert!(right.contains("from: payment-service\r\n    to: orders-db"), "{right}");
+    let left = spliced(&source, &host.edit(&tool, &source, &drawn("left"), &json!({}), false));
+    assert!(left.contains("from: orders-db\r\n    to: payment-service"), "{left}");
+    // Let go over the empty canvas, the node that is made is the relation's other end.
+    let empty = json!({
+        "kind": "connect", "from": "orders-db", "to": "", "fromAnchor": "left", "toPoint": { "x": 900, "y": 420 },
+    });
+    let outcome = host.edit(&tool, &source, &empty, &json!({}), false);
+    let made = outcome["select"].as_str().expect("the new node");
+    let text = spliced(&source, &outcome);
+    assert!(text.contains(&format!("from: {made}\r\n    to: orders-db")), "{text}");
+    assert!(text.contains("x: 900\r\n    row: 7"), "{text}");
+}
