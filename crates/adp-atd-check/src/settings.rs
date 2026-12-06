@@ -16,17 +16,38 @@ use crate::suggest::{closest, did_you_mean};
 use crate::symbols::Symbols;
 use crate::{Finding, finding_at};
 
-const DISL: &str = "https://etalii.net/adp/disl/schema/0.2/disl.schema.json";
-const DESL: &str = "https://etalii.net/adp/desl/schema/0.1/desl.schema.json";
-const FBL: &str = "https://etalii.net/adp/fbl/schema/0.1/fbl.schema.json";
+const DISL: &str = "https://akmeon.net/disl/schema/0.2/disl.schema.json";
+const DESL: &str = "https://akmeon.net/desl/schema/0.1/desl.schema.json";
+const FBL: &str = "https://akmeon.net/fbl/schema/0.1/fbl.schema.json";
+
+/// The schemas' former address, which etalii.adp still accepts as an alias of `akmeon.net` (etalii.adp spec 104).
+const FORMER: &str = "https://etalii.net/adp/";
+const CURRENT: &str = "https://akmeon.net/";
+
+/// A schema address at its current place: the former `etalii.net/adp` address names the same schema.
+fn current(id: &str) -> String {
+    match id.strip_prefix(FORMER) {
+        Some(rest) => format!("{CURRENT}{rest}"),
+        None => id.to_owned(),
+    }
+}
+
+/// An embedded schema, its `$id` and every reference it makes put at the current address, so that a schema read at
+/// either address resolves.
+fn embedded(text: &str, id: &str) -> Json {
+    let text = text.replace(FORMER, CURRENT);
+    let mut schema: Json = serde_json::from_str(&text).expect("an embedded schema");
+    schema["$id"] = Json::String(id.to_owned());
+    schema
+}
 
 fn schemas() -> &'static BTreeMap<&'static str, Json> {
     static SCHEMAS: OnceLock<BTreeMap<&'static str, Json>> = OnceLock::new();
     SCHEMAS.get_or_init(|| {
         BTreeMap::from([
-            (DISL, serde_json::from_str(DISL_SCHEMA).expect("DISL's schema")),
-            (DESL, serde_json::from_str(DESL_SCHEMA).expect("DESL's schema")),
-            (FBL, serde_json::from_str(FBL_SCHEMA).expect("FBL's schema")),
+            (DISL, embedded(DISL_SCHEMA, DISL)),
+            (DESL, embedded(DESL_SCHEMA, DESL)),
+            (FBL, embedded(FBL_SCHEMA, FBL)),
         ])
     })
 }
@@ -35,9 +56,9 @@ struct Embedded;
 
 impl Retrieve for Embedded {
     fn retrieve(&self, uri: &Uri<String>) -> Result<Json, Box<dyn std::error::Error + Send + Sync>> {
-        let id = uri.as_str().trim_end_matches('#');
+        let id = current(uri.as_str().trim_end_matches('#'));
         schemas()
-            .get(id)
+            .get(id.as_str())
             .cloned()
             .ok_or_else(|| format!("'{id}' is not an embedded schema").into())
     }

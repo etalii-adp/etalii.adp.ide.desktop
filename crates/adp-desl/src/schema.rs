@@ -11,15 +11,17 @@ const DESL_SCHEMA: &str = include_str!("../../../vendor/etalii.adp/specification
 const FBL_SCHEMA: &str = include_str!("../../../vendor/etalii.adp/specifications/fbl/fbl.schema.json");
 const DED_SCHEMA: &str = include_str!("../../../vendor/etalii.adp/specifications/ded/ded.schema.json");
 
-/// The address DESL's schema references FBL's under.
-const FBL_ID: &str = "https://etalii.net/adp/fbl/schema/0.1/fbl.schema.json";
+/// The address DESL's schema references FBL's under, and the former address it was published at, which etalii.adp
+/// still accepts as an alias (etalii.adp spec 104).
+const FBL_ID: &str = "https://akmeon.net/fbl/schema/0.1/fbl.schema.json";
+const FBL_FORMER_ID: &str = "https://etalii.net/adp/fbl/schema/0.1/fbl.schema.json";
 
 /// Hands the schema compiler FBL's schema, the one schema DESL's references, and nothing from the network.
 struct Vendored;
 
 impl Retrieve for Vendored {
     fn retrieve(&self, uri: &Uri<String>) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
-        if uri.as_str().trim_end_matches('#') == FBL_ID {
+        if [FBL_ID, FBL_FORMER_ID].contains(&uri.as_str().trim_end_matches('#')) {
             return Ok(serde_json::from_str(FBL_SCHEMA)?);
         }
         Err(format!("'{}' is not a vendored schema", uri.as_str()).into())
